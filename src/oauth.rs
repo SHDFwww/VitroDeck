@@ -41,7 +41,7 @@ pub fn wait_for_callback(port: u16, timeout: Duration) -> anyhow::Result<Callbac
 
         // 只理 /callback，其他路徑一律 404 —— 這個監聽器不供任何檔案。
         let url = req.url().to_string();
-        if !url.starts_with("/callback") {
+        if !(url == "/callback" || url.starts_with("/callback?")) {
             let _ = req.respond(tiny_http::Response::empty(404));
             continue;
         }
@@ -76,7 +76,8 @@ pub fn wait_for_callback(port: u16, timeout: Duration) -> anyhow::Result<Callbac
         if let (Some(code), Some(state)) = (code, state) {
             return Ok(Callback { code, state });
         }
-        anyhow::bail!("回呼缺少 code 或 state");
+        // 沒帶參數的請求（瀏覽器預先載入之類）不算數，繼續等真正的回呼，不要中斷整個登入
+        continue;
     }
 }
 

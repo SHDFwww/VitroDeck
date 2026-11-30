@@ -235,8 +235,47 @@ struct Line {
     until: Option<(i64, i64)>,
 }
 
+/// 設定視窗「PV」分頁裡的取捨。預設值＝沒有這些設定時的樣子，所以預設的畫面跟以前逐位元組一致
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tweak {
+    /// 動態強度：乘在晃動、鼓點縮放、色差、閃光上（0 全停，不影響換句的運鏡）
+    pub motion: f32,
+    /// 演出層壓暗歌詞頁背景的程度
+    pub dim: f32,
+    pub grain: bool,
+    pub vignette: bool,
+    /// 光粒、光澤、散景、漏光
+    pub fx: bool,
+    /// 前奏、間奏的光效
+    pub idle: bool,
+    /// v2 的片頭、片尾曲名卡
+    pub cards: bool,
+}
+
+impl Default for Tweak {
+    fn default() -> Self {
+        Self { motion: 1.0, dim: DIM, grain: true, vignette: true, fx: true, idle: true, cards: true }
+    }
+}
+
+impl Tweak {
+    pub fn of(c: &crate::config::Config) -> Self {
+        Self {
+            motion: c.lyrics_pv_motion.clamp(0.0, 1.5),
+            dim: c.lyrics_pv_dim.clamp(0.0, 0.8),
+            grain: c.lyrics_pv_grain,
+            vignette: c.lyrics_pv_vignette,
+            fx: c.lyrics_pv_fx,
+            idle: c.lyrics_pv_idle,
+            cards: c.lyrics_pv_cards,
+        }
+    }
+}
+
 /// 畫一幀要的東西
 pub struct Input<'a> {
+    /// 設定視窗「PV」分頁的取捨
+    pub tw: Tweak,
     pub lyrics: &'a Lyrics,
     /// 曲目的識別（構圖的亂數種子、快取的鍵）
     pub track: &'a str,
@@ -308,7 +347,7 @@ struct Ghost {
 
 impl Pv {
     pub fn new(gpu: &Gpu, format: wgpu::TextureFormat) -> Self {
-        seg::warm();
+        seg::keep();
         let device = &gpu.device;
         let atlas = sdf::Atlas::new(gpu);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -497,6 +536,7 @@ impl Pv {
         text: &mut Text,
         inp: &Input<'_>,
     ) {
+        seg::keep();
         let (w, h) = gfx::logical(target.width, target.height);
         let ly = inp.lyrics;
         let key = format!("{}|{}|{}|{}|{}x{}|{:?}|{}", inp.track, ly.source, ly.provider, ly.synced.len(), w as u32, h as u32, inp.look, inp.v2);
@@ -551,7 +591,8 @@ impl Pv {
         // 主歌收斂、副歌放開：鏡頭、鼓點、閃光、色差都乘上它
         let c = inp.pulse.energy_conf * 0.6;
         let heat = self.plan.level_at(ly, ms) * (1.0 - c) + inp.pulse.energy * c;
-        let amp = 0.6 + 0.8 * heat;
+        let tw = &inp.tw;
+        let amp = (0.6 + 0.8 * heat) * tw.motion;
         let raw = Beat::at(&inp.pulse, inp.now);
         let beat = raw.scaled(amp);
         // 換句的鏡頭：快到那句時把落點對齊拍點，決定了就不再變
@@ -575,7 +616,7 @@ impl Pv {
         let accent = bright(inp.accent);
         // v2 的顏色跟著封面（強調色換歌時會慢慢變過去），每幀配一次
         for l in self.lines.values_mut() {
-            l.st = l.base.painted(accent);
+            l.st = l.base.painted(accent).trimmed(tw);
         }
         let k = gfx::scale();
         // 現在這段的風格（鏡頭、墊底、全畫面的裝飾照它）；第一句之前算第一段。
@@ -589,9 +630,10 @@ impl Pv {
             None if inp.v2 => Style::of(self.last_look).v2(),
             _ => style::style_at(&self.plan.segs, si),
         }
-        .painted(accent);
+        .painted(accent)
+        .trimmed(tw);
         self.last_look = st.look;
-        let mut back: Vec<Inst> = vec![Inst::rect(w * 0.5, h * 0.5, w + 40.0, h + 40.0, 0.0, [0.0, 0.0, 0.0, DIM]).fixed()];
+        let mut back: Vec<Inst> = vec![Inst::rect(w * 0.5, h * 0.5, w + 40.0, h + 40.0, 0.0, [0.0, 0.0, 0.0, tw.dim]).fixed()];
         if inp.v2 {
             // 整首同一個風格、不刷色，墊底就是封面推出來的那片
             back.push(Inst::rect(w * 0.5, h * 0.5, w + 40.0, h + 40.0, 0.0, st.bg).fixed());
@@ -833,6 +875,7 @@ impl Pv {
             }
             if let Some((ci, t0)) = cue
                 && ci == i
+                && tw.idle
                 && ms >= cue_at(t0)
             {
                 let (mut x0, mut x1, mut y1) = (f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
@@ -849,9 +892,15 @@ impl Pv {
 
         // 鼓點：一圈從畫面中心擴散出去、閃一下（主歌不出，越到副歌越明顯）
         let ring_a = smooth01((heat - 0.3) / 0.35);
-        if raw.hit > 0.02 && st.ring && ring_a > 0.0 {
+        if raw.hit > 0.02 && st.ring && ring_a > 0.0 && tw.motion > 0.0 {
             let q = 1.0 - raw.hit;
-            deco.push(Inst::ring(w * 0.5, h * 0.5, h * (0.18 + 0.55 * ease_out(q)), 2.0 + 4.0 * raw.hit, with_a(st.accent(accent), 0.28 * raw.hit * ring_a)));
+            deco.push(Inst::ring(
+                w * 0.5,
+                h * 0.5,
+                h * (0.18 + 0.55 * ease_out(q)),
+                2.0 + 4.0 * raw.hit,
+                with_a(st.accent(accent), 0.28 * raw.hit * ring_a * tw.motion.min(1.0)),
+            ));
         }
         flash = flash.max(0.05 * st.flash * beat.hit * beat.hit);
         // 前奏、間奏、尾奏沒有字的時候鋪一層流光：上一句退完才淡進，下一句的字出來前淡掉
@@ -863,7 +912,7 @@ impl Pv {
             .map(|l| l.words.as_ref().and_then(|w| w.first()).map_or(l.t, |w| w.t.min(l.t)) - LEAD)
             .find(|&t| t > ms)
             .map_or(f32::INFINITY, |t| t as f32);
-        let idle = if next_in - last_end < IDLE_GAP {
+        let idle = if !tw.idle || next_in - last_end < IDLE_GAP {
             0.0
         } else {
             let t = ms as f32;
@@ -885,7 +934,7 @@ impl Pv {
         };
         match wipe_at(&self.plan.segs, si, ms, w) {
             Some(wp) => {
-                fade(&style::style_at(&self.plan.segs, si - 1), 1.0 - wp.q);
+                fade(&style::style_at(&self.plan.segs, si - 1).trimmed(tw), 1.0 - wp.q);
                 fade(&st, wp.q);
             }
             None => fade(&st, 1.0),
@@ -903,10 +952,13 @@ impl Pv {
             } else {
                 ly.synced.iter().find(|l| !l.text.trim().is_empty()).map_or(f32::NEG_INFINITY, |l| (cam::first_t(l) - LEAD) as f32)
             };
-            idle::title_card(&mut back, &mut self.card, &mut self.atlas, gpu, text, inp.title, inp.artist, (500.0, first_in), ms, &st, la, at, h, k);
+            if tw.cards {
+                idle::title_card(&mut back, &mut self.card, &mut self.atlas, gpu, text, inp.title, inp.artist, (500.0, first_in), ms, &st, la, at, h, k);
+            }
             // 片尾：唱到最後一句、畫面上的字都退完之後，尾奏還夠長就再出一次
             let last = ly.synced.iter().rposition(|l| !l.text.trim().is_empty());
-            if inp.duration > 0
+            if tw.cards
+                && inp.duration > 0
                 && last.is_some_and(|l| cur.is_some_and(|c| c >= l))
                 && last_end.is_finite()
             {
@@ -930,7 +982,7 @@ impl Pv {
         // 暗角與底片顆粒蓋在最上面（字也一起），換段時一樣交叉淡化
         match wipe_at(&self.plan.segs, si, ms, w) {
             Some(wp) => {
-                screen(&mut all, &style::style_at(&self.plan.segs, si - 1), ms, &beat, 1.0 - wp.q, w, h);
+                screen(&mut all, &style::style_at(&self.plan.segs, si - 1).trimmed(tw), ms, &beat, 1.0 - wp.q, w, h);
                 screen(&mut all, &st, ms, &beat, wp.q, w, h);
             }
             None => screen(&mut all, &st, ms, &beat, 1.0, w, h),

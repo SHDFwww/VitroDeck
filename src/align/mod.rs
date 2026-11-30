@@ -44,6 +44,13 @@ const CHUNK_S: f64 = 30.0;
 const MIN_RUN_S: f64 = 3.0;
 /// 相鄰兩輪的「位置 − 時鐘」差超過這麼多就是跳了
 const JUMP_MS: f64 = 50.0;
+/// 兩次 Poll 之間最多留幾個音訊封包（一包約 10 ms，4000 包約 40 秒）。
+/// Poll 平常 0.5～2 秒一次，被限流時最長 30 秒；超過就是沒人來收，丟掉新的
+const PENDING_MAX: usize = 4000;
+/// 沒有歌要量超過這麼久就放掉人聲模型。連續聽歌時一首接一首都會量，不會在中間放掉
+const MODEL_IDLE: Duration = Duration::from_secs(300);
+/// 逐字補全只處理這個長度以內的歌（30 分鐘，錄音緩衝約 115 MB）
+const FILL_MAX_MS: i64 = 30 * 60_000;
 
 /// 最高相關低於這個就當配錯歌
 const WRONG_PEAK: f32 = 0.18;
@@ -92,6 +99,8 @@ enum Msg {
     /// 只有 Spotify 的聲音（`spotcap`）
     Spot(u64, Vec<f32>),
     Poll(Poll),
+    /// 播放器讀不到任何正在播的（Spotify 關了之類）
+    Idle,
     Lyrics(String, Box<Lyrics>),
     /// whisper 聽完了：哪首、聽到什麼、花幾秒、聽的是不是只有 Spotify 的聲音
     Heard(String, Result<Vec<Seg>, String>, f32, bool),
@@ -174,6 +183,8 @@ pub fn fill_words(dir: &Path, key: &str, l: &mut Lyrics) {
 pub fn set_enabled(on: bool, now: Option<(&str, &Lyrics)>) {
     OFF.store(!on, Ordering::Relaxed);
     if !on {
+        // 工人那邊關著就不再處理訊息，也就不會自己去關 Spotify 那條擷取
+        spotcap::set_want(false);
         return;
     }
     spawn();
@@ -211,7 +222,13 @@ fn spot_audio(q: u64, v: Vec<f32>) {
 
 /// 播放器每輪呼叫。`sure` 見 [`Poll::sure`]
 pub fn poll(np: Option<&NowPlaying>, sure: bool) {
-    let (Some(tx), Some(t), true) = (TX.get(), np, enabled()) else { return };
+    let (Some(tx), true) = (TX.get(), enabled()) else { return };
+    // 讀不到播放狀態也要說：不然工人以為還在播，錄音（WANT）一直開著，
+    // 而緩衝只在收到 Poll 時才清，電腦有別的聲音時會一直長
+    let Some(t) = np else {
+        let _ = tx.try_send(Msg::Idle);
+        return;
+    };
     let pos = t.progress_ms + if t.playing { t.at.elapsed().as_millis() as i64 } else { 0 };
     let _ = tx.try_send(Msg::Poll(Poll {
         q: crate::alignrec::qpc_hns(),
@@ -531,7 +548,8 @@ impl Song {
 
     /// 還要不要錄整首的 Spotify 聲音
     fn wants_fill(&self) -> bool {
-        self.fill_todo && !self.deaf
+        // 錄音緩衝照整首長度預先配置（16 kHz），三小時的 DJ Mix 要 690 MB，超過 FILL_MAX_MS 不做
+        self.fill_todo && !self.deaf && self.dur > 0 && self.dur <= FILL_MAX_MS
     }
 
     /// 混音也要送過來：錄不到 Spotify 自己的聲音時才用混音
@@ -577,6 +595,8 @@ struct Worker {
     shared: Arc<Shared>,
     refetch: Sender<NowPlaying>,
     model: Option<umx::Umx>,
+    /// 最後一次有歌要量的時間，閒置太久就放掉模型（[`Worker::trim_model`]）
+    model_used: Instant,
     /// 下載失敗後多久再試
     retry_at: Option<Instant>,
     song: Option<Song>,
@@ -605,6 +625,7 @@ pub fn start(cfg: &Config, paths: &Paths, shared: Arc<Shared>, refetch: Sender<N
         shared,
         refetch,
         model: None,
+        model_used: Instant::now(),
         retry_at: None,
         song: None,
         parked: Vec::new(),
@@ -643,20 +664,44 @@ fn lower_priority() {
 
 impl Worker {
     fn run(&mut self, rx: Receiver<Msg>) {
-        while let Ok(m) = rx.recv() {
-            self.handle(m);
+        use std::sync::mpsc::RecvTimeoutError;
+        // 沒在放歌時一則訊息都不會來，要靠逾時醒來看模型該不該放掉
+        loop {
+            match rx.recv_timeout(Duration::from_secs(60)) {
+                Ok(m) => self.handle(m),
+                Err(RecvTimeoutError::Timeout) => self.trim_model(),
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+
+    /// 模型約佔 28 MB，只有正在量的那首用得到。沒有要量的歌超過 [`MODEL_IDLE`] 就放掉，
+    /// 下次要量再從磁碟讀（不到一秒）。關掉自動對齊時馬上放
+    fn trim_model(&mut self) {
+        if self.model.is_none() {
+            return;
+        }
+        if enabled() && self.song.as_ref().is_some_and(|s| s.synced().is_some() && !s.done) {
+            self.model_used = Instant::now();
+            return;
+        }
+        if !enabled() || self.model_used.elapsed() >= MODEL_IDLE {
+            self.model = None;
+            self.log("模型閒置，先釋放");
         }
     }
 
     fn handle(&mut self, m: Msg) {
         // 剛關掉時佇列裡還沒處理的就丟掉
         if !enabled() && !matches!(m, Msg::Installed(_)) {
+            self.trim_model();
             return;
         }
         match m {
             Msg::Audio(q, v) => {
                 if let Some(s) = self.song.as_mut()
                     && (!s.done || s.wants_mix_clip())
+                    && s.pending.len() < PENDING_MAX
                 {
                     s.pending.push((q, v));
                 }
@@ -664,11 +709,19 @@ impl Worker {
             Msg::Spot(q, v) => {
                 if let Some(s) = self.song.as_mut()
                     && (s.wants_clip() || s.wants_fill())
+                    && s.spot_pending.len() < PENDING_MAX
                 {
                     s.spot_pending.push((q, v));
                 }
             }
             Msg::Poll(p) => self.on_poll(p),
+            Msg::Idle => {
+                self.last = None;
+                if let Some(s) = self.song.as_mut() {
+                    s.pending.clear();
+                    s.spot_pending.clear();
+                }
+            }
             Msg::Lyrics(id, l) => self.on_lyrics(&id, *l),
             Msg::Heard(id, r, secs, spot) => self.on_heard(&id, r, secs, spot),
             Msg::Installed(r) => self.on_installed(r),
@@ -676,6 +729,7 @@ impl Worker {
             Msg::Recheck => self.recheck(),
         }
         self.pump_fill();
+        self.trim_model();
         self.update_want();
     }
 
@@ -711,7 +765,10 @@ impl Worker {
             }
         }
         match umx::Umx::load(&self.model_path) {
-            Ok(m) => self.model = Some(m),
+            Ok(m) => {
+                self.model = Some(m);
+                self.model_used = Instant::now();
+            }
             Err(e) => {
                 crate::warn!("歌詞對齊模型讀不起來：{e}");
                 // 壞掉的檔案刪掉，下次重新下載
@@ -993,6 +1050,10 @@ impl Worker {
                 self.finish(old);
             }
             self.song = self.resume(&p).or_else(|| (p.dur > 0).then(|| Song::new(&p)));
+            // 接著錄的那首已經有歌詞、不會再走 `on_lyrics`；模型可能在中間閒置時放掉了
+            if self.song.as_ref().is_some_and(|s| s.synced().is_some() && !s.done) {
+                self.ensure_model();
+            }
             if let Some((id, l)) = self.stash.take().filter(|(id, _)| *id == p.id) {
                 self.on_lyrics(&id, l);
             }
@@ -1486,6 +1547,7 @@ mod tests {
             shared: shared.clone(),
             refetch: tx,
             model: None,
+            model_used: Instant::now(),
             retry_at: None,
             song: None,
             parked: Vec::new(),
@@ -1546,6 +1608,7 @@ mod tests {
             shared: Arc::new(Shared::default()),
             refetch: tx,
             model: None,
+            model_used: Instant::now(),
             retry_at: None,
             song: None,
             parked: Vec::new(),
@@ -1603,6 +1666,7 @@ mod tests {
             shared: Arc::new(Shared::default()),
             refetch: tx,
             model: None,
+            model_used: Instant::now(),
             retry_at: None,
             song: None,
             parked: Vec::new(),

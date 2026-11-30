@@ -95,7 +95,7 @@ pub fn run(path: &Path, width: u32, height: u32, scene: &str) -> anyhow::Result<
             return Ok(());
         }
 
-        // `prefs[:頁]`：設定視窗（第 4 階段）。頁是 account／display／lyrics／vinyl／mini／viz／about，
+        // `prefs[:頁]`：設定視窗（第 4 階段）。頁是 account／display／lyrics／pv／vinyl／mini／viz／about，
         // 預設 display；`fonts`／`fonts-latin` 是顯示頁打開的中文／英文字型清單（捲到選中的字型，
         // `VITRO_PREFS_HOVER=<第幾列>` 假裝滑鼠停在那個字型上，看預覽框）。圖的大小是視窗的預設大小，不是 `VITRO_SHOT_SIZE`；
         // `VITRO_PREFS_SIZE=寬x高`（邏輯像素）換大小、`VITRO_PREFS_SCROLL=<px>` 捲下去看
@@ -104,6 +104,7 @@ pub fn run(path: &Path, width: u32, height: u32, scene: &str) -> anyhow::Result<
             let page = match rest.trim_start_matches(':') {
                 "account" => Page::Account,
                 "lyrics" | "verify" | "fill" => Page::Lyrics,
+                "pv" => Page::Pv,
                 "vinyl" => Page::Vinyl,
                 "mini" => Page::Mini,
                 "viz" => Page::Viz,
@@ -1491,7 +1492,7 @@ pub fn sheet(path: &Path, start: usize, count: usize) -> anyhow::Result<()> {
             gpu.queue.submit([enc.finish()]);
         }
 
-        let px = cell.read_rgba(&gpu);
+        let px = cell.read_rgba(&gpu)?;
         let (gx, gy) = (k as u32 % cols, k as u32 / cols);
         for y in 0..ch {
             let dst = (((gy * ch + y) * sw + gx * cw) * 4) as usize;

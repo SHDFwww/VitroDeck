@@ -139,6 +139,10 @@ impl Tracker {
 
     /// 音量（各頻段對數強度的平均）平滑一秒多，在最近一分半裡排第幾
     fn loudness(&mut self, v: f32) {
+        // NaN／無限大混進來，平滑值就永遠是 NaN
+        if !v.is_finite() {
+            return;
+        }
         let a = 1.0 - (-HOP_S / LOUD_TAU).exp();
         self.loud += (v - self.loud) * a;
         self.loud_tick += 1;

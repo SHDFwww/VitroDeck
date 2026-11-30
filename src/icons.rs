@@ -39,6 +39,8 @@ pub enum Svg {
     Pip,
     /// 視覺效果：頻譜長條
     Bars,
+    /// PV：畫面框裡一個播放三角
+    Film,
     /// 關於：圓圈裡的 i
     Info,
     // 以下是設定視窗清單用的
@@ -90,6 +92,11 @@ impl Svg {
                 2.1,
             ),
             Svg::Bars => (p("M4.5 10v4M8.25 7v10M12 4v16M15.75 8v8M19.5 10.5v3"), false, 2.4),
+            Svg::Film => (
+                p("M3.5 5h17v14h-17z") + r##"<path fill="#fff" stroke="none" d="M10 8.6l5.4 3.4-5.4 3.4z"/>"##,
+                false,
+                2.1,
+            ),
             Svg::Info => (
                 p("M12 20.5a8.5 8.5 0 1 0 0-17 8.5 8.5 0 0 0 0 17zM12 11v5.5") + r##"<circle fill="#fff" stroke="none" cx="12" cy="7.9" r="1.3"/>"##,
                 false,
@@ -137,7 +144,7 @@ mod tests {
         for ic in [
             Svg::Shuffle, Svg::Prev, Svg::Play, Svg::Pause, Svg::Next, Svg::Repeat, Svg::Heart,
             Svg::HeartFilled, Svg::Device, Svg::Vol, Svg::VolLow, Svg::VolMute, Svg::Gear, Svg::Monitor, Svg::Person,
-            Svg::Mic, Svg::Disc, Svg::Pip, Svg::Bars, Svg::Info, Svg::ChevronLeft, Svg::Check,
+            Svg::Mic, Svg::Disc, Svg::Pip, Svg::Bars, Svg::Film, Svg::Info, Svg::ChevronLeft, Svg::Check,
         ] {
             let px = rasterize(ic, 19);
             let ink: u32 = px.chunks_exact(4).map(|p| p[3] as u32).sum();

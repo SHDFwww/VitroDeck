@@ -73,9 +73,12 @@ pub fn listen(on_activate: impl Fn() + Send + 'static) {
             return;
         };
         loop {
-            if WaitForSingleObject(ev, INFINITE) == WAIT_OBJECT_0 {
-                on_activate();
+            // INFINITE 只會等到觸發；回別的（WAIT_FAILED）代表事件壞了，再等下去只會原地空轉吃滿一顆核心
+            if WaitForSingleObject(ev, INFINITE) != WAIT_OBJECT_0 {
+                crate::warn!("單一實例的喚醒事件失效，第二份啟動時叫不出這份");
+                return;
             }
+            on_activate();
         }
     });
 }

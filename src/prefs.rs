@@ -43,6 +43,7 @@ pub fn page_icon(p: Page) -> (Svg, [f32; 3]) {
         Page::Account => (Svg::Person, tile::GREEN),
         Page::Display => (Svg::Monitor, tile::BLUE),
         Page::Lyrics => (Svg::Mic, tile::PINK),
+        Page::Pv => (Svg::Film, tile::YELLOW),
         Page::Vinyl => (Svg::Disc, tile::ORANGE),
         Page::Mini => (Svg::Pip, tile::PURPLE),
         Page::Viz => (Svg::Bars, tile::CYAN),

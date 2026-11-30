@@ -5,19 +5,85 @@
 //! 再照詞性把詞併成類似文節的詞組（[`zh_words`]）：「的、了、著」、方位詞黏回前一個詞，
 //! 副詞、介詞、助動詞、數量詞黏到後一個詞。
 
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use jieba_rs::{Jieba, Tag};
 
-fn jieba() -> &'static Jieba {
-    static J: OnceLock<Jieba> = OnceLock::new();
-    J.get_or_init(Jieba::new)
+/// jieba 詞典約 33 MB，只有 PV 用得到。以前建好就一直留著，離開 PV 也白佔；
+/// 現在沒人用（PV 沒在畫、也沒人切詞）超過這麼久就放掉，下次打開 PV 再在背景建
+const IDLE: Duration = Duration::from_secs(600);
+
+struct Dict {
+    j: Option<Arc<Jieba>>,
+    used: Option<Instant>,
+    /// [`keep`] 開的背景建置還沒做完
+    building: bool,
+    /// 看門的執行緒在跑（詞典在的時候才有）
+    janitor: bool,
 }
 
-/// 先把詞典建好。第一次建要幾百毫秒，不要卡在畫面第一句
-pub fn warm() {
+static DICT: Mutex<Dict> = Mutex::new(Dict { j: None, used: None, building: false, janitor: false });
+/// 建詞典時拿著：同時要用的人等它建好，不會建出兩份
+static BUILD: Mutex<()> = Mutex::new(());
+
+fn dict() -> MutexGuard<'static, Dict> {
+    DICT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn jieba() -> Arc<Jieba> {
+    {
+        let mut d = dict();
+        d.used = Some(Instant::now());
+        if let Some(j) = &d.j {
+            return j.clone();
+        }
+    }
+    let _b = BUILD.lock().unwrap_or_else(|e| e.into_inner());
+    // 等鎖的這段時間別人可能已經建好了
+    if let Some(j) = dict().j.clone() {
+        return j;
+    }
+    let j = Arc::new(Jieba::new());
+    let mut d = dict();
+    d.j = Some(j.clone());
+    d.used = Some(Instant::now());
+    if !d.janitor {
+        d.janitor = true;
+        std::thread::spawn(janitor);
+    }
+    j
+}
+
+/// 每分鐘看一次，閒置太久就放掉詞典並結束（下次建好時再開一條）
+fn janitor() {
+    loop {
+        std::thread::sleep(Duration::from_secs(60));
+        let mut d = dict();
+        if d.used.is_some_and(|t| t.elapsed() >= IDLE) {
+            let old = d.j.take();
+            d.janitor = false;
+            drop(d);
+            // 正在切詞的人手上還有一份 Arc 的話，等他用完才真的釋放
+            drop(old);
+            return;
+        }
+    }
+}
+
+/// PV 每畫一幀叫一次：記下還在用；詞典不在就在背景先建。
+/// 第一次建要幾百毫秒，不要卡在畫面第一句
+pub fn keep() {
+    let mut d = dict();
+    d.used = Some(Instant::now());
+    if d.j.is_some() || d.building {
+        return;
+    }
+    d.building = true;
+    drop(d);
     std::thread::spawn(|| {
         jieba();
+        dict().building = false;
     });
 }
 
@@ -122,7 +188,8 @@ fn zh_words(chars: &[char]) -> Option<Vec<u8>> {
     // 詞典是簡體。轉了字數要一樣才用（逐字對齊），不一樣就拿原文切
     let simp = crate::zh::tw2s(&s);
     let text = if simp.chars().count() == chars.len() { simp } else { s };
-    let words = jieba().tag(&text, true);
+    let jb = jieba();
+    let words = jb.tag(&text, true);
     let blank = |w: &Tag| w.word.chars().all(char::is_whitespace);
     let mut out = vec![0u8; chars.len()];
     for (k, w) in words.iter().enumerate() {

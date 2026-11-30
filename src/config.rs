@@ -28,7 +28,15 @@ pub fn user_agent() -> String {
 
 /// 優先放 exe 旁邊（可攜、看得到、好備份）。
 /// 真被放到唯讀位置（Program Files 之類）才退回 LOCALAPPDATA。
+///
+/// 結果只算一次：以前每次呼叫（每寫一行 diag.log 也是）都寫刪同一個 `.write_test`，
+/// 多條執行緒同時碰到時可能失敗而退回 LOCALAPPDATA，那一行就寫到別的資料夾去
 pub fn data_dir() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(probe_data_dir).clone()
+}
+
+fn probe_data_dir() -> PathBuf {
     if let Ok(exe) = std::env::current_exe()
         && let Some(beside) = exe.parent() {
             let probe = beside.join(".write_test");
@@ -169,14 +177,35 @@ pub struct Config {
     /// 歌詞頁的文字 PV 模式（實驗中，歌詞頁按 P 切換）：全螢幕演出、跟著節拍動。
     /// 開著時歌詞頁會開 loopback 擷取抓節拍。Rust 版才有
     pub lyrics_pv: bool,
-    /// 文字 PV 的第二版做法（實驗中，只在 `lyrics_pv` 開著時有作用、設定視窗也才出現）：
-    /// 整首一個風格與場景、前後句留在畫面上、顏色只從封面來。關著就是原本的文字 PV。Rust 版才有
+    /// 文字 PV 的版本（設定視窗「PV」分頁的 PV1／PV2，預設 PV2）：
+    /// PV2 整首一個風格與場景、前後句留在畫面上、顏色只從封面來；PV1 是原本的文字 PV。Rust 版才有
     pub lyrics_pv_v2: bool,
     /// 文字PV_v2 的背景幾何圖形（實驗中，v2 開著才有作用、設定視窗也才出現）：很淡的圓、方、三角、叉
     /// 跟著低音到高音起伏。Rust 版才有
     pub lyrics_pv_geo: bool,
     /// 文字PV_v2 的歌詞唱到哪個字才出現哪個字（實驗中）：關掉是整句先淡淡地擺著，唱到的字才亮。Rust 版才有
     pub lyrics_pv_word: bool,
+    /// 設定視窗「PV」分頁的選項（都只在文字 PV 開著時有作用，預設值就是原本的樣子）。
+    /// 風格：`auto` 照段落換，否則是 [`crate::pv::style::Look::key`]
+    pub lyrics_pv_look: String,
+    /// 動態強度（0～1.5）：鏡頭晃動、鼓點縮放、色差、閃光，不管換句的運鏡
+    #[serde(serialize_with = "f32_short")]
+    pub lyrics_pv_motion: f32,
+    /// 聽節拍（開 loopback 偵測 BPM 與鼓點）。關掉就只照歌詞時間與結構演
+    pub lyrics_pv_beat: bool,
+    /// 前奏、間奏的光效（流光；PV2 還有頻譜光帶、飄過的關鍵字與預告倒數）
+    pub lyrics_pv_idle: bool,
+    /// 演出層壓暗歌詞頁背景的程度（0～0.8）
+    #[serde(serialize_with = "f32_short")]
+    pub lyrics_pv_dim: f32,
+    pub lyrics_pv_grain: bool,
+    pub lyrics_pv_vignette: bool,
+    /// 光粒、光澤、散景、漏光
+    pub lyrics_pv_fx: bool,
+    /// PV2 的翻譯字幕（還要「顯示翻譯」開著，歌詞頁按 T 切）
+    pub lyrics_pv_caption: bool,
+    /// PV2 的片頭、片尾曲名卡
+    pub lyrics_pv_cards: bool,
     /// 上次看過更新內容的版本（scene_notes）：比現在的版本舊、而且這版有更新內容，啟動時彈一次。空字串 = 沒記錄過
     pub notes_seen: String,
     /// 主視窗的畫面更新率上限（0 = 跟隨螢幕）。實際取螢幕更新率能整除、不超過它的值，
@@ -238,9 +267,20 @@ impl Default for Config {
             font_scale: 1.0,
             ui_scale: 1.0,
             lyrics_pv: false,
-            lyrics_pv_v2: false,
+            // 開了 PV 直接是 PV2
+            lyrics_pv_v2: true,
             lyrics_pv_geo: false,
             lyrics_pv_word: false,
+            lyrics_pv_look: "auto".into(),
+            lyrics_pv_motion: 1.0,
+            lyrics_pv_beat: true,
+            lyrics_pv_idle: true,
+            lyrics_pv_dim: 0.42,
+            lyrics_pv_grain: true,
+            lyrics_pv_vignette: true,
+            lyrics_pv_fx: true,
+            lyrics_pv_caption: true,
+            lyrics_pv_cards: true,
             notes_seen: String::new(),
             fps_limit: 0,
             taskbar_progress: false,

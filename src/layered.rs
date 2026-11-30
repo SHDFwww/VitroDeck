@@ -117,6 +117,12 @@ impl Layered {
         };
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
         let bmp = unsafe { CreateDIBSection(Some(self.dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)? };
+        if bits.is_null() {
+            unsafe {
+                let _ = DeleteObject(bmp.into());
+            }
+            anyhow::bail!("CreateDIBSection 沒給像素緩衝");
+        }
         self.old = unsafe { SelectObject(self.dc, bmp.into()) };
         self.bmp = bmp;
         self.bits = bits as *mut u8;
@@ -140,7 +146,7 @@ impl Layered {
     /// `pos` 給 `None` 就留在原地（拖曳中不要跟系統搶位置）。
     #[allow(clippy::chunks_exact_to_as_chunks)] // as_chunks 改寫後借用檢查過不了，維持 chunks_exact
     pub fn present(&mut self, rgba: &[u8], w: u32, h: u32, pos: Option<(i32, i32)>) -> anyhow::Result<()> {
-        anyhow::ensure!(rgba.len() == (w * h * 4) as usize, "像素數量對不上");
+        anyhow::ensure!(rgba.len() == w as usize * h as usize * 4, "像素數量對不上");
         self.ensure(w, h)?;
         // GDI 要 BGRA
         let dst = unsafe { std::slice::from_raw_parts_mut(self.bits, rgba.len()) };
@@ -366,7 +372,7 @@ mod test_app {
             }
             match &mut r.out {
                 Out::Layered(lay) => {
-                    let rgba = target.read_rgba(&r.gpu);
+                    let rgba = target.read_rgba(&r.gpu)?;
                     lay.present(&rgba, w, h, None)?;
                 }
                 Out::Dwm { surface, config, blit } => {

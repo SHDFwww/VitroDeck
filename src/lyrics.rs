@@ -181,28 +181,38 @@ fn parse_stamp(s: &str) -> Option<i64> {
     if frac.is_empty() {
         return Some(mm * 60_000 + ss * 1000);
     }
-    // 兩位數是百分秒、三位數是毫秒
-    let frac_ms: i64 = if frac.len() >= 3 {
-        frac[..3].parse().ok()?
-    } else {
-        frac.parse::<i64>().ok()? * 10
+    // 小數點後面是秒的小數：一位是十分之一秒、兩位是百分秒、三位以上取到毫秒
+    // （以前一位數也乘 10，[01:02.5] 被算成 50 ms 而不是 500 ms）
+    let frac_ms: i64 = match frac.len() {
+        1 => frac.parse::<i64>().ok()? * 100,
+        2 => frac.parse::<i64>().ok()? * 10,
+        _ => frac[..3].parse().ok()?,
     };
     Some(mm * 60_000 + ss * 1000 + frac_ms)
 }
 
 /// Enhanced LRC（A2）會在句中插入 `<mm:ss.xx>` 逐字標記。LRCLIB 抽樣看到的
 /// 都是行級，但它是社群投稿的，難保沒有；不濾掉會把標記當歌詞顯示出來。
+///
+/// 只拿掉長得像時間標記的 `<…>`（裡面只有數字、`:`、`.`），其他照留：
+/// 以前遇到 `<` 就吃到下一個 `>`，歌詞裡的「I <3 you」後半句整段不見。
 fn strip_word_tags(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut depth = 0usize;
-    for c in s.chars() {
-        match c {
-            '<' => depth += 1,
-            '>' if depth > 0 => depth -= 1,
-            _ if depth == 0 => out.push(c),
-            _ => {}
+    let mut rest = s;
+    while let Some(i) = rest.find('<') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        match after.find('>') {
+            Some(j) if j > 0 && after[..j].chars().all(|c| c.is_ascii_digit() || c == ':' || c == '.') => {
+                rest = &after[j + 1..];
+            }
+            _ => {
+                out.push('<');
+                rest = after;
+            }
         }
     }
+    out.push_str(rest);
     out
 }
 
@@ -747,8 +757,23 @@ impl Fetcher {
 
 #[cfg(test)]
 mod tests {
-    use super::{Fetcher, set_track_offset, shift, to_traditional};
+    use super::{Fetcher, parse_stamp, set_track_offset, shift, strip_word_tags, to_traditional};
     use crate::config::Config;
+
+    #[test]
+    fn lrc_時間小數位數() {
+        assert_eq!(parse_stamp("01:02.5"), Some(62_500));
+        assert_eq!(parse_stamp("01:02.50"), Some(62_500));
+        assert_eq!(parse_stamp("01:02.500"), Some(62_500));
+        assert_eq!(parse_stamp("01:02"), Some(62_000));
+    }
+
+    #[test]
+    fn 逐字標記只拿掉時間() {
+        assert_eq!(strip_word_tags("<00:01.20>你<00:01.50>好"), "你好");
+        assert_eq!(strip_word_tags("I <3 you, <b>yes</b>"), "I <3 you, <b>yes</b>");
+        assert_eq!(strip_word_tags("a < b > c"), "a < b > c");
+    }
 
     /// 整條來源鏈連真的網路，手動跑：`cargo test live_chain -- --ignored --nocapture`
     #[test]

@@ -175,7 +175,7 @@ pub enum Fun {
     Sin, Cos, Tan, Asin, Acos, Atan, Atan2, Abs, Floor, Ceil, Min, Max, Log, Log10, Exp,
     Pow, Sqrt, Random,
     Div, Above, Below, Equal, Bnot, Mod, Sqr, Sign, Sigmoid, BitAnd, Band, Bor, RandInt,
-    Rand, Int, Invsqrt,
+    Rand, Int, Invsqrt, Round,
 }
 
 #[derive(Debug, Clone)]
@@ -489,11 +489,18 @@ impl<'v> Parser<'v> {
             // 位元反相在這批 preset 裡沒出現過，但語法上允許
             return Ok(Expr::Neg(Box::new(self.unary()?)));
         }
-        // 前置 ++／-- 一律當成 += 1
-        if self.eat_punct("++") || self.eat_punct("--") {
+        // 前置 ++ 是 += 1、-- 是 -= 1（以前 -- 也當成加，preset 裡的 `--a.t1` 方向反了）
+        let step = if self.eat_punct("++") {
+            Some(1.0)
+        } else if self.eat_punct("--") {
+            Some(-1.0)
+        } else {
+            None
+        };
+        if let Some(d) = step {
             let inner = self.unary()?;
             if let Expr::Var(i) = inner {
-                return Ok(Expr::Assign(Place::Var(i), Some(BinOp::Add), Box::new(Expr::Num(1.0))));
+                return Ok(Expr::Assign(Place::Var(i), Some(BinOp::Add), Box::new(Expr::Num(d))));
             }
             return Ok(inner);
         }
@@ -643,7 +650,8 @@ fn math_fun(name: &str) -> Option<Fun> {
         "pow" => Fun::Pow,
         "sqrt" => Fun::Sqrt,
         "random" => Fun::Random,
-        "round" => Fun::Floor,
+        // Math.round：.5 往正無窮進位（-2.5 → -2），不是 floor
+        "round" => Fun::Round,
         _ => return None,
     })
 }
@@ -951,6 +959,7 @@ impl Vm {
                     Fun::Atan2 => x.atan2(y),
                     Fun::Abs => x.abs(),
                     Fun::Floor | Fun::Int => x.floor(),
+                    Fun::Round => (x + 0.5).floor(),
                     Fun::Ceil => x.ceil(),
                     Fun::Min => x.min(y),
                     Fun::Max => x.max(y),
@@ -981,8 +990,10 @@ impl Vm {
                         if x.abs() < 1e-5 { 1.0 } else { 0.0 }
                     }
                     Fun::Mod => {
-                        let yi = y.floor();
-                        if yi == 0.0 { 0.0 } else { (x.floor() as i64 % yi as i64) as f64 }
+                        // 先轉整數再判 0：y 是 NaN（log(-1) 之類）時 floor 還是 NaN、不等於 0，
+                        // 轉成 i64 卻變 0，整數除以 0 會讓整個程式當掉。i64::MIN % -1 也會溢位，用 wrapping
+                        let yi = y.floor() as i64;
+                        if yi == 0 { 0.0 } else { (x.floor() as i64).wrapping_rem(yi) as f64 }
                     }
                     Fun::Sign => {
                         if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }
@@ -1141,6 +1152,22 @@ mod tests {
         let (vm, vars) = run("b=a.n=5;a.m=b+1;");
         assert_eq!(vm.get(vars.find("n").unwrap()), 5.0);
         assert_eq!(vm.get(vars.find("m").unwrap()), 6.0);
+    }
+
+    #[test]
+    fn 前置遞減與round() {
+        assert_eq!(val("a.t=5;--a.t;", "t"), 4.0);
+        assert_eq!(val("a.t=5;++a.t;", "t"), 6.0);
+        assert_eq!(val("a.x=Math.round(2.5);", "x"), 3.0);
+        assert_eq!(val("a.x=Math.round(-2.5);", "x"), -2.0);
+        assert_eq!(val("a.x=Math.round(1.4);", "x"), 1.0);
+    }
+
+    #[test]
+    fn mod遇到nan與溢位不當掉() {
+        assert_eq!(val("a.x=mod(7,log(-1));", "x"), 0.0);
+        assert_eq!(val("a.x=mod(-1e300,-1);", "x"), 0.0);
+        assert_eq!(val("a.x=mod(7,3);", "x"), 1.0);
     }
 
     #[test]

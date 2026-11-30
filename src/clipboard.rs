@@ -5,11 +5,11 @@
 //!
 //! 直接打 Win32（`CF_UNICODETEXT`），不為了這兩件事多背一個相依套件。
 
-use windows::Win32::Foundation::{HANDLE, HGLOBAL};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 
 /// 開著剪貼簿的期間持有它，離開作用域一定關掉 —— 忘了關的話
@@ -44,8 +44,10 @@ pub fn get_text() -> Option<String> {
         if p.is_null() {
             return None;
         }
+        // 掃到 NUL 為止，但不超過這塊記憶體的大小：別的程式放進來的文字不一定有結尾的 0
+        let cap = GlobalSize(mem) / 2;
         let mut n = 0usize;
-        while *p.add(n) != 0 {
+        while n < cap && *p.add(n) != 0 {
             n += 1;
         }
         let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
@@ -64,12 +66,18 @@ pub fn set_text(s: &str) -> bool {
         let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) else { return false };
         let p = GlobalLock(mem) as *mut u16;
         if p.is_null() {
+            let _ = GlobalFree(Some(mem));
             return false;
         }
         std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
         let _ = GlobalUnlock(mem);
-        // 成功之後這塊記憶體歸系統管，不能再釋放
-        SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(mem.0))).is_ok()
+        // 成功之後這塊記憶體歸系統管，不能再釋放；失敗的話還是我們的，要自己放掉
+        if SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(mem.0))).is_ok() {
+            true
+        } else {
+            let _ = GlobalFree(Some(mem));
+            false
+        }
     }
 }
 

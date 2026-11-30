@@ -408,6 +408,11 @@ const CALM: [(Duration, f32); 3] =
     [(Duration::from_secs(20), 60.0), (Duration::from_secs(40), 30.0), (Duration::from_secs(60), 10.0)];
 /// 停畫時多久看一次該不該醒（播放恢復、換歌、poller 有話要說）。這些沒有事件可等
 const PARK_POLL: Duration = Duration::from_millis(200);
+/// 縮在系統列、Discord 狀態開著時，多久醒來同步一次
+const PRESENCE_POLL: Duration = Duration::from_secs(1);
+/// 中央前後幾張以內才去抓封面。畫面上是前後 7 張（`scene_flow::SPAN`），
+/// 多留一些給快速滑動時先抓起來
+const ART_NEAR: f32 = 24.0;
 /// 文字 PV 的節拍擷取在這首不能演之後還留多久：切歌時歌詞先變「載入中」，
 /// 下一首有逐字的話馬上又要用，不必關掉重開、節拍重新抓
 const PV_EAR_KEEP: Duration = Duration::from_secs(8);
@@ -638,8 +643,6 @@ struct App {
     chrome: f32,
     /// 上面那個的線性版本。緩動不能直接套在自己身上，不然方向一換就會跳。
     chrome_t: f32,
-    /// 文字 PV 鎖定的風格（O 鍵輪），`None` 照段落自動換。不存檔
-    pv_look: Option<pv::style::Look>,
     /// 一般歌詞頁換成文字 PV 的進度（1 = PV）。目標是 `pv_want`
     pv_mix: anim::Tween,
     /// 現在該不該是 PV：開著、這首的歌詞有時間軸、切歌後待滿 `pv::HOLD_S`
@@ -2082,6 +2085,10 @@ impl App {
         self.in_tray = true;
         // 系統列那套自己管迴圈，停畫的狀態用不到了
         self.parked = None;
+        // 縮著就不會 draw，視覺效果／文字 PV 的擷取要在這裡關（跟 park 一樣），
+        // 不然在那兩頁縮下去，背景會一直錄音算頻譜。叫回來後 draw 會再打開
+        audio::set_pv(false);
+        audio::set_viz(false);
         // 迴圈平常是 Poll，靠重繪時的限幀睡眠降速；停畫之後 Poll 會空轉吃滿一顆核心。
         // 縮著的時候改成有事件才醒（系統列點擊、第二份敲門都是事件）
         el.set_control_flow(ControlFlow::Wait);
@@ -2410,8 +2417,16 @@ impl App {
         let Some(st) = self.setup.as_mut() else { return };
         let ctrl = self.mods.control_key();
         match key {
-            Key::Named(NamedKey::Escape) => self.setup = None,
-            Key::Named(NamedKey::Enter) => self.act(ui::Hit::SetupSave),
+            Key::Named(NamedKey::Escape) => {
+                self.setup = None;
+                return;
+            }
+            // 存檔失敗會寫 st.err；不能掉到下面被清掉，按 Enter 才看得到錯誤
+            Key::Named(NamedKey::Enter) => {
+                self.act(ui::Hit::SetupSave);
+                self.caret_t = Instant::now();
+                return;
+            }
             Key::Named(NamedKey::Backspace) if ctrl => st.input.text.clear(),
             Key::Named(NamedKey::Backspace) => st.input.backspace(),
             Key::Character(c) if ctrl && c.as_str().eq_ignore_ascii_case("v") => {
@@ -2656,12 +2671,9 @@ impl App {
             }
             // 文字 PV 的風格：自動 → 霓虹 → 紙本 → 衝擊 → 故障 → 浮遊 → 自動
             Key::Character(c) if c.as_str().eq_ignore_ascii_case("o") && self.view == View::Now && self.cfg.lyrics_pv => {
-                use pv::style::LOOKS;
-                self.pv_look = match self.pv_look {
-                    None => Some(LOOKS[0]),
-                    Some(l) => LOOKS.iter().position(|&x| x == l).and_then(|i| LOOKS.get(i + 1)).copied(),
-                };
-                self.toast(match self.pv_look {
+                // 跟設定視窗「PV」分頁的風格走同一條路（現在會存檔）
+                self.set_item(settings::Item::LyricsPvLook, settings::Edit::Cycle(1));
+                self.toast(match pv::style::Look::parse(&self.cfg.lyrics_pv_look) {
                     Some(l) => format!("PV 風格：{}", l.name()),
                     None => "PV 風格：自動（照段落換）".to_string(),
                 });
@@ -2766,6 +2778,10 @@ impl App {
         // 設定面板開著的時候它吃掉全部的點擊 —— 疊層本來就該擋住底下的東西
         if self.settings_open {
             return ui::hit_settings(&ui::settings(fw, fh, settings::ITEMS.len()), mx, my);
+        }
+        // 說明頁沒有可點的東西，但要擋住底下的封面與控制列（點擊由滑鼠事件那邊拿來關掉它）
+        if self.help_open {
+            return None;
         }
         match self.view {
             View::Browse => {
@@ -3205,6 +3221,7 @@ impl App {
     }
 
     /// 把收藏清單（或示範資料）組成這一幀要畫的封面。
+    #[allow(clippy::too_many_arguments)]
     fn build_albums(
         art: &mut art::ArtCache,
         library: &[spotify::Album],
@@ -3215,6 +3232,9 @@ impl App {
         // 幽靈的進退場進度與換圖脈衝
         ghost_anim: f32,
         pulse: Option<(f32, f32)>,
+        // 中央的位置。離太遠的封面畫不到，只拿已經在快取裡的、不去下載：
+        // 以前每幀對整個收藏都叫 get，啟動時幾百張畫面外的排在下載佇列前面，眼前的反而最後才到
+        centre: f32,
     ) -> Vec<scene_flow::Album> {
         if use_fake {
             return fake
@@ -3229,13 +3249,18 @@ impl App {
         }
         let mut out: Vec<scene_flow::Album> = library
             .iter()
-            .map(|a| scene_flow::Album {
-                name: a.name.clone(),
-                // 中央那張底下那行：專輯、清單、曲目各自不同
-                artist: a.subtitle(),
+            .enumerate()
+            .map(|(i, a)| {
                 // 側面用 300px 就夠，中央那張才值得用 640
-                art: art.get(if a.art_sm.is_empty() { &a.art } else { &a.art_sm }),
-                fx: Default::default(),
+                let url = if a.art_sm.is_empty() { &a.art } else { &a.art_sm };
+                let near = (i as f32 - centre).abs() <= ART_NEAR;
+                scene_flow::Album {
+                    name: a.name.clone(),
+                    // 中央那張底下那行：專輯、清單、曲目各自不同
+                    artist: a.subtitle(),
+                    art: if near { art.get(url) } else { art.get_cached(url) },
+                    fx: Default::default(),
+                }
             })
             .collect();
         // 幽靈插在 `ghost_at`，不是接在最後面。SMTC 那條沒有網址，
@@ -3267,11 +3292,20 @@ impl App {
         out
     }
 
+    /// 文字 PV 要不要開 loopback：聽節拍，或 PV2 的背景幾何、間奏頻譜光帶要頻譜
+    fn pv_listens(&self) -> bool {
+        let c = &self.cfg;
+        c.lyrics_pv_beat || (c.lyrics_pv_v2 && (c.lyrics_pv_geo || c.lyrics_pv_idle))
+    }
+
     fn draw(&mut self) {
         audio::set_viz(self.view == View::Viz);
         // 只在這首能演（或剛演完）時擷取，沒逐字的歌設定開著也不開
         audio::set_pv(
-            self.view == View::Now && self.cfg.lyrics_pv && self.pv_ear.is_some_and(|t| t.elapsed() < PV_EAR_KEEP),
+            self.view == View::Now
+                && self.cfg.lyrics_pv
+                && self.pv_listens()
+                && self.pv_ear.is_some_and(|t| t.elapsed() < PV_EAR_KEEP),
         );
         let now = self.player.shared.now.lock().ok().and_then(|g| g.clone());
         if now.as_ref().is_some_and(|n| n.playing) {
@@ -3573,7 +3607,7 @@ impl App {
                 }
                 let albums = Self::build_albums(&mut r.art, list, &self.fake,
                                                 self.library.is_empty(), ghost, self.ghost_anim,
-                                                self.ghost_pulse.and_then(pulse_fx));
+                                                self.ghost_pulse.and_then(pulse_fx), self.centre);
                 let bar_art = now.as_ref().map(|n| match &n.art {
                     player::Art::Url(u) => r.art.get(u),
                     player::Art::SmtcThumb => r.art.get_cached(&n.id),
@@ -3775,7 +3809,8 @@ impl App {
                         ms: s.ms_now(),
                         mix,
                         track: &s.track,
-                        pulse: self.spec.lock().map(|s| s.pulse).unwrap_or_default(),
+                        // 不聽節拍就給空的脈動：沒有拍點、沒有響度，只剩歌詞時間與結構
+                        pulse: if self.cfg.lyrics_pv_beat { self.spec.lock().map(|s| s.pulse).unwrap_or_default() } else { Default::default() },
                         spec: self.spec.lock().map(|s| pv::idle::spec_from(&s.level)).unwrap_or_default(),
                         geo: self.cfg.lyrics_pv_geo,
                         word: self.cfg.lyrics_pv_word,
@@ -3785,7 +3820,9 @@ impl App {
                         duration: s.dur,
                         now: Instant::now(),
                         chrome: self.trans.as_ref().filter(|t| t.from == View::Now).map_or(self.chrome, |t| t.chrome0),
-                        look: self.pv_look,
+                        look: pv::style::Look::parse(&self.cfg.lyrics_pv_look),
+                        caption: self.cfg.lyrics_pv_caption,
+                        tw: pv::Tweak::of(&self.cfg),
                         v2: self.cfg.lyrics_pv_v2,
                         freeze: std::mem::take(&mut self.pv_freeze),
                     })
@@ -4124,19 +4161,10 @@ impl ApplicationHandler<UserEv> for App {
             self.set_screen_mode(ScreenMode::Span);
         }
 
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let surface = instance.create_surface(window.clone()).expect("建不了 surface");
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            ..Default::default()
-        }))
-        .expect("找不到可用的介面卡");
+        let (instance, surface, adapter) = gfx::for_window(window.clone()).expect("找不到可用的介面卡");
         let info = adapter.get_info();
         println!("GPU: {} ({:?})", info.name, info.backend);
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                .expect("要不到 device");
+        let (device, queue) = gfx::open_device(&adapter).expect("要不到 device");
         let gpu = gfx::Gpu { device, queue, adapter_name: info.name.clone() };
 
         let size = window.inner_size();
@@ -4204,7 +4232,10 @@ impl ApplicationHandler<UserEv> for App {
         // 停畫的話還要定時看該不該醒
         if self.in_tray || self.parked.is_some() {
             let poll = self.parked.as_ref().map(|_| Instant::now() + PARK_POLL);
-            let due = [self.mini.as_ref().map(|m| m.next_due()), self.prefs.as_ref().map(|p| p.next_due()), poll];
+            // Discord 狀態靠這裡的 sync_presence 推過去；播放執行緒叫不醒迴圈，
+            // 縮在系統列時不定時醒來的話，換歌了 Discord 還停在上一首
+            let presence = self.presence.as_ref().map(|_| Instant::now() + PRESENCE_POLL);
+            let due = [self.mini.as_ref().map(|m| m.next_due()), self.prefs.as_ref().map(|p| p.next_due()), poll, presence];
             el.set_control_flow(match due.into_iter().flatten().min() {
                 Some(t) => ControlFlow::WaitUntil(t),
                 None => ControlFlow::Wait,
@@ -4330,6 +4361,15 @@ impl ApplicationHandler<UserEv> for App {
                 if state == ElementState::Pressed && button == MouseButton::Left =>
             {
                 self.last_mouse = Instant::now();
+                // 說明開著時點哪裡都是關掉它，跟按鍵一樣（以前會點穿到底下的封面）。
+                // 其他面板疊在說明上面的話照它們自己的處理
+                let above = self.notes_open || self.picker.is_some() || self.setup.is_some()
+                    || self.about_open || self.devices_open || self.settings_open;
+                if self.help_open && !above {
+                    self.help_open = false;
+                    self.hover = None;
+                    return;
+                }
                 // 按下當下重算一次，不要信任上一次移動留下的值 ——
                 // 畫面會自己動（封面捲、控制列淡出），hover 可能已經過期
                 if let Some(hit) = self.hit_test() {
@@ -4793,7 +4833,6 @@ fn main() -> anyhow::Result<()> {
         screen_mode: ScreenMode::Windowed,
         windowed: None,
         chrome: 1.0,
-        pv_look: None,
         pv_mix: anim::Tween::new(0.0, pv::MIX_S, anim::EASE),
         pv_want: false,
         pv_track: (String::new(), Instant::now()),
@@ -4844,7 +4883,8 @@ fn main() -> anyhow::Result<()> {
             .iter()
             .position(|a| a == "--fps")
             .and_then(|i| args.get(i + 1))
-            .and_then(|v| v.parse().ok())
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|f| f.is_finite() && (1.0..=1000.0).contains(f))
             .unwrap_or(0.0),
         boot,
         first_frame_reported: false,

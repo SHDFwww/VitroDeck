@@ -363,6 +363,9 @@ pub struct Glass {
     /// 模糊來回用的暫存。key 是（降取樣倍率, σ）—— 只看倍率的話，
     /// 同一幀裡兩個倍率相同的模糊會寫進同一張材質，先算完的那張會被蓋掉。
     blurs: std::collections::HashMap<(u32, u32), (Offscreen, Offscreen)>,
+    /// `blurs` 是在哪個縮放下建的。鍵裡的 σ 乘過縮放，縮放一變舊的那批就再也用不到，
+    /// 不清掉的話拖縮放滑桿、換 DPI 時每個新數值都多留一組（3440×1440 一組約 10 MB）
+    blur_scale: u32,
     /// 封面流、歌詞頁各一張：背景封面先鋪在上面再拿去模糊（見 `Glass::backdrop_src`）
     backdrop: [Option<Offscreen>; 2],
     /// 折射用的半解析度清晰圖
@@ -666,6 +669,7 @@ impl Glass {
             instances,
             capacity: INITIAL_CAPACITY,
             blurs: std::collections::HashMap::new(),
+            blur_scale: 1.0f32.to_bits(),
             backdrop: [None, None],
             sharp: None,
             mid: None,
@@ -1032,7 +1036,12 @@ impl Glass {
         sigma: f32,
     ) -> wgpu::TextureView {
         // σ 是邏輯像素，模糊是在實體解析度的材質上做的
-        let sigma = sigma * crate::gfx::scale();
+        let scale = crate::gfx::scale();
+        if scale.to_bits() != self.blur_scale {
+            self.blurs.clear();
+            self.blur_scale = scale.to_bits();
+        }
+        let sigma = sigma * scale;
         let div = blur_div(sigma);
         let (bw, bh) = ((scene.width / div).max(1), (scene.height / div).max(1));
         // 先整組搬出來再用。留在 map 裡的話 `self.blurs` 的可變借用會擋住

@@ -123,7 +123,8 @@ pub fn run(vendor: &Path, out: &Path) -> anyhow::Result<()> {
         }
 
         if method == "POST" {
-            if let Some(pack) = url.strip_prefix("/save/") {
+            // 只收 PACKS 裡的名稱：不檢查的話 `/save/..%2F..%2Fx` 可以寫到資料夾外面
+            if let Some(pack) = url.strip_prefix("/save/").filter(|p| PACKS.iter().any(|(n, _)| n == p)) {
                 let pack = pack.to_string();
                 let mut body = String::new();
                 let _ = req.as_reader().read_to_string(&mut body);

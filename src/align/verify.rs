@@ -452,7 +452,10 @@ fn unzip(zip: &[u8], dst: &Path) -> anyhow::Result<usize> {
         let Some(file) = name.rsplit('/').next().filter(|f| wanted(f)) else { continue };
         let start = local + 30 + u16le(local + 26).ok_or_else(bad)? + u16le(local + 28).ok_or_else(bad)?;
         let raw = zip.get(start..start + size).ok_or_else(bad)?;
-        let mut f = std::fs::File::create(dst.join(file))?;
+        // exe 先寫成 .part，全部解完才改名：`ready()` 只看 exe 在不在，
+        // 中途被打斷的話不能留下「exe 在、DLL 缺」而被當成裝好了
+        let out = if file == EXE { dst.join(format!("{EXE}.part")) } else { dst.join(file) };
+        let mut f = std::fs::File::create(out)?;
         match method {
             0 => f.write_all(raw)?,
             8 => {
@@ -461,6 +464,10 @@ fn unzip(zip: &[u8], dst: &Path) -> anyhow::Result<usize> {
             m => bail!("zip 的壓縮法 {m}"),
         }
         done += 1;
+    }
+    let part = dst.join(format!("{EXE}.part"));
+    if part.exists() {
+        std::fs::rename(part, dst.join(EXE))?;
     }
     Ok(done)
 }

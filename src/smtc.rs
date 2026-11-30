@@ -100,7 +100,9 @@ impl Smtc {
     fn session(&self) -> Option<Session> {
         let sessions = self.mgr.GetSessions().ok()?;
         for s in sessions {
-            let id = s.SourceAppUserModelId().ok()?.to_string().to_lowercase();
+            // 單一 session 讀不到 id（剛關掉的瀏覽器分頁之類）就跳過，不能整個放棄、漏掉 Spotify
+            let Ok(id) = s.SourceAppUserModelId() else { continue };
+            let id = id.to_string().to_lowercase();
             if id.contains(&self.app_hint) {
                 return Some(s);
             }
@@ -177,12 +179,13 @@ impl Smtc {
         let reference = props.Thumbnail().ok()?;
         let stream = pollster::block_on(reference.OpenReadAsync().ok()?).ok()?;
         let size = stream.Size().ok()?;
-        if size == 0 {
+        // 縮圖通常幾十 KB；異常的大小不讀
+        if size == 0 || size > 16 * 1024 * 1024 {
             return None;
         }
         let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0).ok()?).ok()?;
-        pollster::block_on(reader.LoadAsync(size as u32).ok()?).ok()?;
-        let mut buf = vec![0u8; size as usize];
+        let got = pollster::block_on(reader.LoadAsync(size as u32).ok()?).ok()?;
+        let mut buf = vec![0u8; got.min(size as u32) as usize];
         reader.ReadBytes(&mut buf).ok()?;
         Some(buf)
     }

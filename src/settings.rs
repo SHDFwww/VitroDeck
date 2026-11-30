@@ -71,6 +71,25 @@ pub enum Item {
     LyricsPvGeo,
     /// v2 的歌詞唱到哪個字才出現哪個字（實驗中）。跟背景幾何圖形一樣，文字 PV 與 v2 都開著才出現
     LyricsPvWord,
+    /// 以下是「PV」分頁的選項，都只在設定視窗；文字 PV 關著時變淡
+    /// 風格：自動（照段落換）或鎖定十種之一
+    LyricsPvLook,
+    /// 動態強度：鏡頭晃動、鼓點縮放、色差、閃光
+    LyricsPvMotion,
+    /// 聽節拍
+    LyricsPvBeat,
+    /// 前奏、間奏的光效
+    LyricsPvIdle,
+    /// 背景壓暗
+    LyricsPvDim,
+    LyricsPvGrain,
+    LyricsPvVignette,
+    /// 光粒、光澤、散景、漏光
+    LyricsPvFx,
+    /// PV2 的翻譯字幕
+    LyricsPvCaption,
+    /// PV2 的片頭、片尾曲名卡
+    LyricsPvCards,
     /// 播放時聽歌聲自動校正歌詞時間、抓配錯歌的歌詞（`align/`）。只在設定視窗
     LyricsAutoalign,
     /// 聽寫歌聲、比對歌詞的字來判斷配錯（`align/verify.rs`）。只在設定視窗，而且自動對齊開著才出現
@@ -187,9 +206,19 @@ impl Item {
             Item::FontScale => "字型大小",
             Item::UiScale => "介面大小",
             Item::LyricsPv => "文字 PV",
-            Item::LyricsPvV2 => "文字PV_v2",
+            Item::LyricsPvV2 => "版本",
             Item::LyricsPvGeo => "背景幾何圖形",
             Item::LyricsPvWord => "唱到才出現的字",
+            Item::LyricsPvLook => "風格",
+            Item::LyricsPvMotion => "動態強度",
+            Item::LyricsPvBeat => "聽節拍",
+            Item::LyricsPvIdle => "前奏間奏光效",
+            Item::LyricsPvDim => "背景壓暗",
+            Item::LyricsPvGrain => "底片顆粒",
+            Item::LyricsPvVignette => "暗角",
+            Item::LyricsPvFx => "光粒、光澤、散景",
+            Item::LyricsPvCards => "片頭片尾曲名卡",
+            Item::LyricsPvCaption => "翻譯字幕",
             Item::LyricsAutoalign => "自動對齊歌詞",
             Item::LyricsVerify => "比對歌詞內容",
             Item::LyricsWordFill => "逐句歌詞補成逐字",
@@ -248,9 +277,22 @@ impl Item {
             Item::LyricsTraditional => on_off(cfg.lyrics_traditional),
             Item::Ktv => on_off(cfg.ktv),
             Item::LyricsPv => on_off(cfg.lyrics_pv),
-            Item::LyricsPvV2 => on_off(cfg.lyrics_pv_v2),
+            Item::LyricsPvV2 => (if cfg.lyrics_pv_v2 { "PV2" } else { "PV1" }).into(),
             Item::LyricsPvGeo => on_off(cfg.lyrics_pv_geo),
             Item::LyricsPvWord => on_off(cfg.lyrics_pv_word),
+            Item::LyricsPvLook => match crate::pv::style::Look::parse(&cfg.lyrics_pv_look) {
+                Some(l) => l.name().into(),
+                None => "自動".into(),
+            },
+            Item::LyricsPvMotion => format!("{:.0}%", cfg.lyrics_pv_motion * 100.0),
+            Item::LyricsPvBeat => on_off(cfg.lyrics_pv_beat),
+            Item::LyricsPvIdle => on_off(cfg.lyrics_pv_idle),
+            Item::LyricsPvDim => format!("{:.0}%", cfg.lyrics_pv_dim * 100.0),
+            Item::LyricsPvGrain => on_off(cfg.lyrics_pv_grain),
+            Item::LyricsPvVignette => on_off(cfg.lyrics_pv_vignette),
+            Item::LyricsPvFx => on_off(cfg.lyrics_pv_fx),
+            Item::LyricsPvCaption => on_off(cfg.lyrics_pv_caption),
+            Item::LyricsPvCards => on_off(cfg.lyrics_pv_cards),
             Item::LyricsAutoalign => on_off(cfg.lyrics_autoalign),
             Item::LyricsVerify => on_off(cfg.lyrics_verify),
             Item::LyricsWordFill => on_off(cfg.lyrics_wordfill),
@@ -345,6 +387,22 @@ impl Item {
             Item::LyricsPvV2 => cfg.lyrics_pv_v2 = !cfg.lyrics_pv_v2,
             Item::LyricsPvGeo => cfg.lyrics_pv_geo = !cfg.lyrics_pv_geo,
             Item::LyricsPvWord => cfg.lyrics_pv_word = !cfg.lyrics_pv_word,
+            // 鍵盤與 O 鍵：自動 → 十種 → 自動，繞一圈
+            Item::LyricsPvLook => {
+                let n = PV_LOOKS.len() as i32 + 1;
+                self.set_step(cfg, (self.step(cfg) as i32 + d).rem_euclid(n) as usize);
+            }
+            Item::LyricsPvMotion | Item::LyricsPvDim => {
+                let n = if self == Item::LyricsPvMotion { PV_MOTION_STEPS } else { PV_DIM_STEPS } as i32;
+                self.set_step(cfg, (self.step(cfg) as i32 + d).clamp(0, n - 1) as usize);
+            }
+            Item::LyricsPvBeat => cfg.lyrics_pv_beat = !cfg.lyrics_pv_beat,
+            Item::LyricsPvIdle => cfg.lyrics_pv_idle = !cfg.lyrics_pv_idle,
+            Item::LyricsPvGrain => cfg.lyrics_pv_grain = !cfg.lyrics_pv_grain,
+            Item::LyricsPvVignette => cfg.lyrics_pv_vignette = !cfg.lyrics_pv_vignette,
+            Item::LyricsPvFx => cfg.lyrics_pv_fx = !cfg.lyrics_pv_fx,
+            Item::LyricsPvCaption => cfg.lyrics_pv_caption = !cfg.lyrics_pv_caption,
+            Item::LyricsPvCards => cfg.lyrics_pv_cards = !cfg.lyrics_pv_cards,
             Item::LyricsAutoalign => cfg.lyrics_autoalign = !cfg.lyrics_autoalign,
             Item::LyricsVerify => cfg.lyrics_verify = !cfg.lyrics_verify,
             Item::LyricsWordFill => cfg.lyrics_wordfill = !cfg.lyrics_wordfill,
@@ -406,9 +464,19 @@ impl Item {
     /// 在設定視窗裡用什麼控件
     pub fn control(self) -> Control {
         match self {
-            Item::Sort | Item::Screen | Item::VizFps | Item::VizCategory | Item::Appearance | Item::FpsLimit => {
-                Control::Choice
-            }
+            Item::Sort
+            | Item::Screen
+            | Item::VizFps
+            | Item::VizCategory
+            | Item::Appearance
+            | Item::FpsLimit
+            | Item::LyricsPvV2 => Control::Choice,
+            // 自動加十種風格，十一格；值寫風格名
+            Item::LyricsPvLook => Control::Slider { steps: PV_LOOKS.len() + 1, ticks: true },
+            // 一格 25%，0%～150%
+            Item::LyricsPvMotion => Control::Slider { steps: PV_MOTION_STEPS, ticks: true },
+            // 一格 5%，0%～80%
+            Item::LyricsPvDim => Control::Slider { steps: PV_DIM_STEPS, ticks: false },
             // 一格 10%，50%～200%
             Item::CoverScale => Control::Slider { steps: 16, ticks: false },
             // 一格 100ms，±3 秒
@@ -438,9 +506,15 @@ impl Item {
             Item::LyricsTraditional => cfg.lyrics_traditional,
             Item::Ktv => cfg.ktv,
             Item::LyricsPv => cfg.lyrics_pv,
-            Item::LyricsPvV2 => cfg.lyrics_pv_v2,
             Item::LyricsPvGeo => cfg.lyrics_pv_geo,
             Item::LyricsPvWord => cfg.lyrics_pv_word,
+            Item::LyricsPvBeat => cfg.lyrics_pv_beat,
+            Item::LyricsPvIdle => cfg.lyrics_pv_idle,
+            Item::LyricsPvGrain => cfg.lyrics_pv_grain,
+            Item::LyricsPvVignette => cfg.lyrics_pv_vignette,
+            Item::LyricsPvFx => cfg.lyrics_pv_fx,
+            Item::LyricsPvCaption => cfg.lyrics_pv_caption,
+            Item::LyricsPvCards => cfg.lyrics_pv_cards,
             Item::LyricsAutoalign => cfg.lyrics_autoalign,
             Item::LyricsVerify => cfg.lyrics_verify,
             Item::LyricsWordFill => cfg.lyrics_wordfill,
@@ -470,6 +544,7 @@ impl Item {
             Item::VizCategory => VIZ_CATS.iter().map(|c| c.label().to_string()).collect(),
             Item::Appearance => APPEARANCES.iter().map(|a| a.label().to_string()).collect(),
             Item::FpsLimit => v(&["跟隨螢幕", "120", "60", "30"]),
+            Item::LyricsPvV2 => v(&["PV1", "PV2"]),
             _ => Vec::new(),
         }
     }
@@ -489,6 +564,7 @@ impl Item {
                 APPEARANCES.iter().position(|v| *v == a)
             }
             Item::FpsLimit => LIMITS.iter().position(|v| *v == cfg.fps_limit),
+            Item::LyricsPvV2 => Some(cfg.lyrics_pv_v2 as usize),
             _ => None,
         };
         i.filter(|i| *i < self.choices(screens).len()).unwrap_or(0)
@@ -502,6 +578,7 @@ impl Item {
             Item::VizCategory => cfg.viz_category = VIZ_CATS.get(i).unwrap_or(&VIZ_CATS[0]).key().to_string(),
             Item::Appearance => cfg.appearance = APPEARANCES.get(i).copied().unwrap_or_default().key().to_string(),
             Item::FpsLimit => cfg.fps_limit = *LIMITS.get(i).unwrap_or(&LIMITS[0]),
+            Item::LyricsPvV2 => cfg.lyrics_pv_v2 = i >= 1,
             _ => {}
         }
     }
@@ -518,6 +595,11 @@ impl Item {
                 .map_or(2, |(i, _)| i),
             Item::FontScale => zoom_step(cfg.font_scale),
             Item::UiScale => zoom_step(cfg.ui_scale),
+            Item::LyricsPvLook => {
+                crate::pv::style::Look::parse(&cfg.lyrics_pv_look).map_or(0, |l| PV_LOOKS.iter().position(|x| *x == l).map_or(0, |i| i + 1))
+            }
+            Item::LyricsPvMotion => ((cfg.lyrics_pv_motion * 4.0).round() as i32).clamp(0, PV_MOTION_STEPS as i32 - 1) as usize,
+            Item::LyricsPvDim => ((cfg.lyrics_pv_dim * 20.0).round() as i32).clamp(0, PV_DIM_STEPS as i32 - 1) as usize,
             _ => 0,
         }
     }
@@ -529,6 +611,11 @@ impl Item {
             Item::VinylRpm => cfg.vinyl_rpm = RPM_STEPS[i.min(RPM_STEPS.len() - 1)],
             Item::FontScale => cfg.font_scale = zoom_of(i),
             Item::UiScale => cfg.ui_scale = zoom_of(i),
+            Item::LyricsPvLook => {
+                cfg.lyrics_pv_look = i.checked_sub(1).and_then(|i| PV_LOOKS.get(i)).map_or("auto", |l| l.key()).to_string()
+            }
+            Item::LyricsPvMotion => cfg.lyrics_pv_motion = i.min(PV_MOTION_STEPS - 1) as f32 / 4.0,
+            Item::LyricsPvDim => cfg.lyrics_pv_dim = i.min(PV_DIM_STEPS - 1) as f32 / 20.0,
             _ => {}
         }
     }
@@ -552,6 +639,20 @@ impl Item {
             Item::MiniLocked | Item::MiniLyrics => !cfg.mini_enabled,
             Item::VinylRpm => !cfg.vinyl,
             Item::VizFps | Item::VizCategory | Item::VizShaders => !cfg.viz_enabled,
+            // PV 分頁：文字 PV 關著時，其他選項沒有對象
+            Item::LyricsPvV2
+            | Item::LyricsPvLook
+            | Item::LyricsPvMotion
+            | Item::LyricsPvBeat
+            | Item::LyricsPvIdle
+            | Item::LyricsPvDim
+            | Item::LyricsPvGrain
+            | Item::LyricsPvVignette
+            | Item::LyricsPvFx
+            | Item::LyricsPvGeo
+            | Item::LyricsPvWord
+            | Item::LyricsPvCaption
+            | Item::LyricsPvCards => !cfg.lyrics_pv,
             _ => false,
         }
     }
@@ -559,8 +660,8 @@ impl Item {
     /// 現在不顯示的列（不是停用：整列不畫、鍵盤也走不到）。只跟著別的開關才有意義的選項
     pub fn hidden(self, cfg: &Config) -> bool {
         match self {
-            Item::LyricsPvV2 => !cfg.lyrics_pv,
-            Item::LyricsPvGeo | Item::LyricsPvWord => !(cfg.lyrics_pv && cfg.lyrics_pv_v2),
+            // PV2 才有的
+            Item::LyricsPvGeo | Item::LyricsPvWord | Item::LyricsPvCaption | Item::LyricsPvCards => !cfg.lyrics_pv_v2,
             Item::LyricsVerify | Item::LyricsWordFill => !cfg.lyrics_autoalign,
             _ => false,
         }
@@ -605,6 +706,9 @@ pub enum Edit {
     Press,
 }
 
+const PV_LOOKS: [crate::pv::style::Look; 10] = crate::pv::style::LOOKS;
+const PV_MOTION_STEPS: usize = 7;
+const PV_DIM_STEPS: usize = 17;
 const SORTS: [&str; 4] = ["added", "name", "artist", "year"];
 const FPS: [u32; 4] = [30, 60, 120, 0];
 /// 畫面更新率上限的選項，0 = 跟隨螢幕
@@ -625,13 +729,14 @@ pub enum Page {
     Account,
     Display,
     Lyrics,
+    Pv,
     Vinyl,
     Mini,
     Viz,
     About,
 }
 
-pub const PAGES: [Page; 7] = [Page::Account, Page::Display, Page::Lyrics, Page::Vinyl, Page::Mini, Page::Viz, Page::About];
+pub const PAGES: [Page; 8] = [Page::Account, Page::Display, Page::Lyrics, Page::Pv, Page::Vinyl, Page::Mini, Page::Viz, Page::About];
 
 impl Page {
     pub fn label(self) -> &'static str {
@@ -639,6 +744,7 @@ impl Page {
             Page::Account => "帳號與播放",
             Page::Display => "顯示",
             Page::Lyrics => "歌詞",
+            Page::Pv => "PV",
             Page::Vinyl => "唱片",
             Page::Mini => "迷你視窗",
             Page::Viz => "視覺效果",
@@ -658,7 +764,13 @@ impl Page {
                 ("顏色", &[I::Appearance, I::AccentFollow]),
                 ("進階", &[I::FpsLimit]),
             ],
-            Page::Lyrics => &[("", &[I::LyricsOffset, I::LyricsAutoalign, I::LyricsVerify, I::LyricsWordFill, I::LyricsTraditional, I::Ktv]), ("", &[I::LyricsPv, I::LyricsPvV2, I::LyricsPvGeo, I::LyricsPvWord])],
+            Page::Lyrics => &[("", &[I::LyricsOffset, I::LyricsAutoalign, I::LyricsVerify, I::LyricsWordFill, I::LyricsTraditional, I::Ktv])],
+            Page::Pv => &[
+                ("", &[I::LyricsPv, I::LyricsPvV2, I::LyricsPvLook]),
+                ("動態", &[I::LyricsPvMotion, I::LyricsPvBeat, I::LyricsPvIdle]),
+                ("畫面", &[I::LyricsPvDim, I::LyricsPvGrain, I::LyricsPvVignette, I::LyricsPvFx]),
+                ("PV2", &[I::LyricsPvGeo, I::LyricsPvWord, I::LyricsPvCaption, I::LyricsPvCards]),
+            ],
             Page::Vinyl => &[("", &[I::Vinyl, I::VinylRpm])],
             Page::Mini => &[("", &[I::MiniEnabled, I::MiniLocked, I::MiniLyrics, I::MiniRecall])],
             Page::Viz => &[("", &[I::VizEnabled]), ("MilkDrop", &[I::VizFps, I::VizCategory, I::VizShaders])],
@@ -701,7 +813,7 @@ mod tests {
         for it in ITEMS {
             assert_eq!(all.iter().filter(|x| *x == it).count(), 1, "{it:?}");
         }
-        assert_eq!(all.len(), ITEMS.len() + 18, "多出來的只有外觀、強調色、叫回迷你視窗、兩個字型、字型大小、介面大小、文字 PV 四列、自動對齊、比對歌詞、逐句補逐字、更新率上限、工作列的進度、曲名與 Discord");
+        assert_eq!(all.len(), ITEMS.len() + 28, "多出來的只有外觀、強調色、叫回迷你視窗、兩個字型、字型大小、介面大小、文字 PV 與 PV 分頁共十四列、自動對齊、比對歌詞、逐句補逐字、更新率上限、工作列的進度、曲名與 Discord");
     }
 
     #[test]

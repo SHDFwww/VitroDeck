@@ -115,6 +115,9 @@ fn wide() -> bool {
     crate::align::enabled() || crate::alignrec::on()
 }
 
+/// 多久檢查一次 Windows 的預設輸出裝置換了沒
+const DEVICE_CHECK: Duration = Duration::from_secs(2);
+
 pub fn start() -> Shared {
     let shared: Shared = Arc::new(Mutex::new(Spectrum::default()));
     let out = shared.clone();
@@ -145,6 +148,10 @@ pub fn start() -> Shared {
 fn capture_once(out: &Shared) -> anyhow::Result<()> {
     let enumerator = wasapi::DeviceEnumerator::new()?;
     let device = enumerator.get_default_device(&Direction::Render)?;
+    // 換了預設輸出（耳機、喇叭兩個都還插著）時舊的 client 不會失效，會一直錄到沒在用的那個、
+    // 整片安靜。隔一陣子比一次預設裝置的 id，換了就出去重開
+    let dev_id = device.get_id().ok();
+    let mut dev_check = Instant::now();
     let mut client = device.get_iaudioclient()?;
 
     let fmt = WaveFormat::new(32, 32, &SampleType::Float, SAMPLE_RATE, 2, None);
@@ -198,6 +205,14 @@ fn capture_once(out: &Shared) -> anyhow::Result<()> {
         if !needed() || wide() != big {
             let _ = client.stop_stream();
             return Ok(());
+        }
+        if dev_check.elapsed() >= DEVICE_CHECK {
+            dev_check = Instant::now();
+            let now_id = enumerator.get_default_device(&Direction::Render).and_then(|d| d.get_id()).ok();
+            if now_id.is_some() && now_id != dev_id {
+                let _ = client.stop_stream();
+                return Ok(());
+            }
         }
         // 一次 GetBuffer 只拿一個封包。醒得晚時佇列裡會有好幾個，只讀一個的話剩下的
         // 要等下一次事件，積著積著就溢位 —— 對齊時每次醒來都讀到空為止

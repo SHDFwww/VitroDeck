@@ -147,6 +147,8 @@ pub fn run(path: &Path, width: u32, height: u32, scene: &str) -> anyhow::Result<
                 geo: std::env::var_os("VITRO_PV_GEO").is_some(),
                 word: std::env::var_os("VITRO_PV_WORD").is_some(),
                 bands: fake_bands(sms),
+                caption: true,
+                tw: crate::pv::Tweak::default(),
                 freeze,
             }),
         )?;

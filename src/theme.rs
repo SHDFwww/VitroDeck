@@ -1031,6 +1031,7 @@ pub mod tile {
     pub const BLUE: [f32; 3] = [0.039, 0.518, 1.0];
     pub const PINK: [f32; 3] = [1.0, 0.216, 0.373];
     pub const ORANGE: [f32; 3] = [1.0, 0.624, 0.039];
+    pub const YELLOW: [f32; 3] = [0.95, 0.72, 0.0];
     pub const PURPLE: [f32; 3] = [0.749, 0.353, 0.949];
     pub const CYAN: [f32; 3] = [0.196, 0.678, 0.902];
     pub const GRAY: [f32; 3] = [0.557, 0.557, 0.576];

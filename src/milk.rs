@@ -392,6 +392,9 @@ pub struct Milk {
 const CWAVE_MAX: usize = 131_072;
 const WAVE_MAX: usize = 32_768;
 const SHAPE_MAX: usize = 65_536;
+/// 動態向量＋暗中心＋外框的頂點上限。動態向量最多 128×128 個、每個 2 點（網格上限 128），
+/// 其餘幾十個。以前固定 8192，preset 設了大網格與密的動態向量會畫到緩衝區外面
+const EXTRA_MAX: usize = 128 * 128 * 2 + 1024;
 
 /// 浮點回授緩衝。`gfx::Offscreen` 綁死了 sRGB 格式，這裡要自己的。
 struct Offscreen2 {
@@ -589,7 +592,7 @@ impl Milk {
 
         let extra_verts = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("milk extras"),
-            size: (8192 * std::mem::size_of::<WaveVert>()) as u64,
+            size: (EXTRA_MAX * std::mem::size_of::<WaveVert>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1220,6 +1223,10 @@ impl Milk {
         // frame_eqs 設好的 q1..q32 要傳給 pixel_eqs（它們共用同一個 vm，
         // 所以其實不用搬，但 baseVals 重設時不能把 q 洗掉）
         let qv: Vec<f64> = self.slots.q.iter().map(|&s| self.vm.get(s)).collect();
+        // 每個頂點要從「frame_eqs 跑完的值」開始，不是從 baseVals（MilkDrop 是把
+        // per-frame 的 zoom/rot/… 複製進 per-vertex 再跑 pixel_eqs）。以前用 baseVals，
+        // frame_eqs 對內建變數的動畫全部被洗掉，波形、外框讀到的也是最後一個頂點的值。
+        let frame_vals: Vec<(usize, f64)> = base.iter().map(|&(s, _)| (s, self.vm.get(s))).collect();
 
         let sl = &self.slots;
         let aspect = w as f64 / h.max(1) as f64;
@@ -1248,8 +1255,8 @@ impl Milk {
                 let rad = (px * px * aspectx * aspectx + py * py * aspecty * aspecty).sqrt();
                 let ang = if rad < 1e-9 { 0.0 } else { py.atan2(px) };
 
-                // 每個頂點都從 baseVals 重新開始，不然上一個頂點的修改會累積
-                for (s, v) in &base {
+                // 每個頂點都從 frame_eqs 的結果重新開始，不然上一個頂點的修改會累積
+                for (s, v) in &frame_vals {
                     self.vm.set(*s, *v);
                 }
                 for (k, slot) in sl.q.iter().enumerate() {
@@ -1306,6 +1313,10 @@ impl Milk {
             }
         }
         self.prog.pixel = pixel_prog;
+        // 後面的波形、形狀、外框、uniform 要讀 frame_eqs 的值，不能讀到最後一個頂點的
+        for (s, v) in &frame_vals {
+            self.vm.set(*s, *v);
+        }
     }
 
     /// 把時域波形變成線段。八種 `wave_mode` 的幾何全部照抄 butterchurn 的
@@ -2510,7 +2521,7 @@ impl Milk {
             gpu.queue.write_buffer(&self.cwave_verts, 0, bytemuck::cast_slice(&self.cwave_data));
         }
         if !self.extra_data.is_empty() {
-            self.extra_data.truncate(8192);
+            self.extra_data.truncate(EXTRA_MAX);
             gpu.queue.write_buffer(&self.extra_verts, 0, bytemuck::cast_slice(&self.extra_data));
         }
 
@@ -2583,6 +2594,9 @@ impl Milk {
                 pass.set_pipeline(&self.mv_pipe);
                 pass.set_vertex_buffer(0, self.extra_verts.slice(..));
                 for (start, count) in &self.extra_lines {
+                    if (start + count) as usize > EXTRA_MAX {
+                        continue;
+                    }
                     pass.draw(*start..*start + *count, 0..1);
                 }
             }
@@ -2660,6 +2674,9 @@ impl Milk {
                 pass.set_pipeline(&self.shape_pipe);
                 pass.set_vertex_buffer(0, self.extra_verts.slice(..));
                 for (start, count) in &self.extra_tris {
+                    if (start + count) as usize > EXTRA_MAX {
+                        continue;
+                    }
                     pass.draw(*start..*start + *count, 0..1);
                 }
             }

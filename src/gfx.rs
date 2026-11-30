@@ -12,18 +12,93 @@ pub struct Gpu {
     pub adapter_name: String,
 }
 
+/// 跟介面卡要裝置。
+///
+/// 材質尺寸上限要照介面卡給的：預設的 `Limits` 只有 8192，「跨所有螢幕」
+/// 遇到三台 4K（11520 寬）在 configure 那一刻就當掉；D3D12 的卡通常給 16384。
+///
+/// 沒被 error scope 接住的驗證錯誤，wgpu 預設是 panic（整個程式結束）。改成寫 diag.log
+/// （同一句 60 秒內只記一次），撐過這一幀；裝置遺失（驅動重置、TDR）也記下來。
+///
+/// 配置模式用 `MemoryUsage`：預設的 `Performance` 每次跟驅動要 64 MB 的主記憶體區塊
+/// （上傳、讀回各一塊，整塊常駐），這個程式實際只用到幾 MB，私有記憶體白白多 70～80 MB。
+pub fn open_device(adapter: &wgpu::Adapter) -> anyhow::Result<(wgpu::Device, wgpu::Queue)> {
+    let desc = wgpu::DeviceDescriptor {
+        required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
+        ..Default::default()
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&desc))?;
+    device.on_uncaptured_error(std::sync::Arc::new(|e: wgpu::Error| {
+        crate::warn!("繪圖錯誤（未攔截）：{e}");
+    }));
+    device.set_device_lost_callback(|reason, msg| {
+        crate::warn!("繪圖裝置遺失：{reason:?} {msg}");
+    });
+    Ok((device, queue))
+}
+
+/// 依序試的後端。一次只初始化一套：預設的「全部」會把 Vulkan 和 DX12 兩套驅動都載入、
+/// 都初始化，最後只用其中一套，多佔約 17 MB。Vulkan 在前是因為一路驗證的都是它；
+/// 沒有 Vulkan 驅動（或它不能輸出到這個視窗）的電腦退回 DX12。`WGPU_BACKEND` 可以強制指定
+fn backend_order() -> Vec<wgpu::Backends> {
+    match wgpu::Backends::from_env() {
+        Some(b) => vec![b],
+        None => vec![wgpu::Backends::VULKAN, wgpu::Backends::DX12],
+    }
+}
+
+fn instance_for(backends: wgpu::Backends) -> wgpu::Instance {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = backends;
+    wgpu::Instance::new(desc)
+}
+
+/// 主視窗用：照 [`backend_order`] 一個一個試，回傳能輸出到這個視窗的那一套
+pub fn for_window(
+    window: Arc<winit::window::Window>,
+) -> anyhow::Result<(wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter)> {
+    let mut last = anyhow::anyhow!("沒有可試的繪圖後端");
+    for b in backend_order() {
+        let instance = instance_for(b);
+        let surface = match instance.create_surface(window.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                last = e.into();
+                continue;
+            }
+        };
+        match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            ..Default::default()
+        })) {
+            Ok(adapter) => return Ok((instance, surface, adapter)),
+            Err(e) => last = e.into(),
+        }
+    }
+    Err(last)
+}
+
 impl Gpu {
     /// 不需要視窗的裝置，離屏算圖用。
     pub fn headless() -> anyhow::Result<Self> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))?;
-        let name = adapter.get_info().name;
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
-        Ok(Self { device, queue, adapter_name: name })
+        let mut last = anyhow::anyhow!("沒有可試的繪圖後端");
+        for b in backend_order() {
+            let instance = instance_for(b);
+            match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            })) {
+                Ok(adapter) => {
+                    let name = adapter.get_info().name;
+                    let (device, queue) = open_device(&adapter)?;
+                    return Ok(Self { device, queue, adapter_name: name });
+                }
+                Err(e) => last = e.into(),
+            }
+        }
+        Err(last)
     }
 }
 
@@ -40,8 +115,7 @@ impl Gpu {
         }))?;
         let info = adapter.get_info();
         let name = format!("{} ({:?})", info.name, info.backend);
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
+        let (device, queue) = open_device(&adapter)?;
         Ok(Self { device, queue, adapter_name: name })
     }
 }
@@ -256,7 +330,8 @@ impl Offscreen {
     ///
     /// GPU→CPU 的複製要求每列的位元組數對齊到 256，所以視窗寬度不是 64 的
     /// 倍數時會有 padding，必須一列一列搬回去，不能整塊當成連續的。
-    pub fn read_rgba(&self, gpu: &Gpu) -> Vec<u8> {
+    /// 驅動重置或裝置遺失時映射會失敗，回錯誤讓呼叫端略過這一幀，不要整個程式當掉
+    pub fn read_rgba(&self, gpu: &Gpu) -> anyhow::Result<Vec<u8>> {
         const ALIGN: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let unpadded = self.width * 4;
         let padded = unpadded.div_ceil(ALIGN) * ALIGN;
@@ -295,10 +370,10 @@ impl Offscreen {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
-        rx.recv().ok();
+        gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+        rx.recv()??;
 
-        let data = slice.get_mapped_range().expect("讀回緩衝區映射失敗");
+        let data = slice.get_mapped_range()?;
         let mut out = Vec::with_capacity((unpadded * self.height) as usize);
         for row in 0..self.height {
             let start = (row * padded) as usize;
@@ -306,11 +381,11 @@ impl Offscreen {
         }
         drop(data);
         buffer.unmap();
-        out
+        Ok(out)
     }
 
     pub fn save_png(&self, gpu: &Gpu, path: &std::path::Path) -> anyhow::Result<()> {
-        let rgba = self.read_rgba(gpu);
+        let rgba = self.read_rgba(gpu)?;
         let img = image::RgbaImage::from_raw(self.width, self.height, rgba)
             .ok_or_else(|| anyhow::anyhow!("尺寸跟資料量對不上"))?;
         if let Some(d) = path.parent() {

@@ -17,6 +17,9 @@ const KEY: [u8; 16] = [0x40, 0x47, 0x61, 0x77, 0x5e, 0x32, 0x74, 0x47, 0x51, 0x3
 /// 歌詞候選與曲目長度差超過這個就不是同一個版本
 const MAX_DELTA_MS: i64 = 3000;
 
+/// KRC 解壓後的上限
+const KRC_MAX: u64 = 4 * 1024 * 1024;
+
 /// 解開 KRC 的外殼，回傳純文字。
 pub fn decode_krc(raw: &[u8]) -> Option<String> {
     if raw.len() <= 4 || &raw[..4] != b"krc1" {
@@ -24,7 +27,11 @@ pub fn decode_krc(raw: &[u8]) -> Option<String> {
     }
     let xored: Vec<u8> = raw[4..].iter().enumerate().map(|(i, b)| b ^ KEY[i % KEY.len()]).collect();
     let mut out = Vec::new();
-    flate2::read::ZlibDecoder::new(xored.as_slice()).read_to_end(&mut out).ok()?;
+    // 歌詞頂多幾十 KB；設上限，壞掉或惡意的資料不會解出幾 GB 把記憶體吃光
+    flate2::read::ZlibDecoder::new(xored.as_slice()).take(KRC_MAX).read_to_end(&mut out).ok()?;
+    if out.len() as u64 >= KRC_MAX {
+        return None;
+    }
     let text = String::from_utf8(out).ok()?;
     Some(text.trim_start_matches('\u{feff}').to_string())
 }

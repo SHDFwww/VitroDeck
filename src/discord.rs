@@ -330,7 +330,8 @@ fn activity_json(a: &Activity) -> Value {
     } else {
         format!("Paused · {}", a.artist)
     };
-    let state = if state.trim().is_empty() { "Paused".to_string() } else { state };
+    // 播放中又沒有歌手就不放第二行（以前會寫成 Paused）；暫停中沒有歌手才只寫 Paused
+    let state = if state.trim().is_empty() && a.span.is_none() { "Paused".to_string() } else { state };
     let mut assets = json!({ "large_image": a.art.as_deref().unwrap_or(ICON) });
     if let Some(album) = text(&a.album) {
         assets["large_text"] = album.into();

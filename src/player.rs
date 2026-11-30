@@ -28,6 +28,8 @@ use crate::spotify::{ApiError, Spotify};
 const SMTC_TICK: Duration = Duration::from_millis(500);
 const WEB_IDLE: Duration = Duration::from_secs(30);
 const WEB_HIDDEN: Duration = Duration::from_secs(120);
+/// 遠端播放時按了控制鍵，隔多久重問 Web API（Spotify 那邊要一下才更新）
+const WEB_AFTER_CMD: Duration = Duration::from_millis(800);
 const POLL_BLOCKED: Duration = Duration::from_secs(30);
 /// 跳轉之後多久內不信任讀回來的位置（見 `seek_hold`）
 const SEEK_HOLD: Duration = Duration::from_secs(3);
@@ -245,6 +247,9 @@ fn run(mut cfg: Config, paths: Paths, shared: Arc<Shared>, rx: Receiver<Cmd>) {
     let mut want_lyrics = false;
     let mut want_art = false;
     let mut web_next = Instant::now();
+    // 上一次 Web API 讀到的狀態。兩次輪詢之間（30／120 秒）沿用它，
+    // 不然 SMTC 那一輪（0.5 秒）讀到 None 就會把遠端裝置的播放狀態清掉
+    let mut web_last: Option<NowPlaying> = None;
     let mut last_id = String::new();
     // 縮在系統列時換歌，這首的曲目資訊（愛心、音量）／歌詞被跳過了沒。叫回來時只補跳過的那首：
     // 以前一律當作剛換歌，縮著期間根本沒換歌也要重打 `/me/player` 與 `/me/library/contains`
@@ -397,17 +402,20 @@ fn run(mut cfg: Config, paths: Paths, shared: Arc<Shared>, rx: Receiver<Cmd>) {
                     for p in [&paths.albums, &paths.playlists, &paths.resolved, &paths.tracks] {
                         let _ = std::fs::remove_file(p);
                     }
-                    // 歌詞快取是一首一個 json，逐一刪；資料夾本身留著
-                    if let Ok(rd) = std::fs::read_dir(&paths.lyrics) {
-                        for e in rd.flatten() {
-                            if e.path().is_file() {
-                                let _ = std::fs::remove_file(e.path());
+                    // 歌詞快取是一首一個 json、封面快取一張一個檔，逐一刪；資料夾本身留著
+                    for dir in [paths.lyrics.clone(), paths.cache.join("art")] {
+                        if let Ok(rd) = std::fs::read_dir(&dir) {
+                            for e in rd.flatten() {
+                                if e.path().is_file() {
+                                    let _ = std::fs::remove_file(e.path());
+                                }
                             }
                         }
                     }
                     matcher.forget_all();
                     tracks_cache.clear();
                     pending_meta = None;
+                    web_last = None;
                     last_id.clear();
                     shared.authed.store(false, Ordering::Relaxed);
                     shared.need_reauth.store(false, Ordering::Relaxed);
@@ -419,18 +427,39 @@ fn run(mut cfg: Config, paths: Paths, shared: Arc<Shared>, rx: Receiver<Cmd>) {
                 Cmd::Seek(ms) => {
                     seek_hold = Some((ms, Instant::now()));
                     apply_control(&smtc, &mut sp, Cmd::Seek(ms), &shared);
+                    web_next = web_next.min(Instant::now() + WEB_AFTER_CMD);
                 }
-                other => apply_control(&smtc, &mut sp, other, &shared),
+                other => {
+                    apply_control(&smtc, &mut sp, other, &shared);
+                    // 遠端裝置在播時畫面靠 Web API 的快照，按了暫停／下一首要早點重問，
+                    // 不然要等到下一輪（30 秒）才看得到。本機 SMTC 在播時用不到 web_next
+                    web_next = web_next.min(Instant::now() + WEB_AFTER_CMD);
+                }
             }
         }
 
         // ---- 讀狀態 ----
         let mut np = smtc.as_ref().and_then(|s| from_smtc(s, &mut sp, &mut matcher, &cfg));
-        if np.is_none() && Instant::now() >= web_next {
-            np = from_web(&mut sp, &shared);
-            // 沒有本機 session 時才會走到這，那通常代表在手機上播，
-            // 拉長間隔省配額。
-            web_next = Instant::now() + if visible { WEB_IDLE } else { WEB_HIDDEN };
+        if np.is_some() {
+            web_last = None;
+        } else {
+            // 沿用的快照照時間推進；推到曲末代表遠端換歌了，提早問一次
+            if let Some(t) = web_last.as_mut().filter(|t| t.playing) {
+                let before = t.progress_ms;
+                t.progress_ms += t.at.elapsed().as_millis() as i64;
+                t.at = Instant::now();
+                // 只在「這一輪跨過曲末」時提早問，問回來還停在曲末的話不會每輪重打
+                if t.duration_ms > 0 && before < t.duration_ms && t.progress_ms >= t.duration_ms {
+                    web_next = Instant::now();
+                }
+            }
+            if Instant::now() >= web_next {
+                web_last = from_web(&mut sp, &shared);
+                // 沒有本機 session 時才會走到這，那通常代表在手機上播，
+                // 拉長間隔省配額。
+                web_next = Instant::now() + if visible { WEB_IDLE } else { WEB_HIDDEN };
+            }
+            np = web_last.clone();
         }
         let lead_ms = np.as_mut().map_or(0, |t| {
             // 這個修正是跟自動對齊一起來的，對齊關著時位置照 Spotify 給的，跟沒有這個功能時一樣
@@ -522,6 +551,9 @@ fn run(mut cfg: Config, paths: Paths, shared: Arc<Shared>, rx: Receiver<Cmd>) {
 
         // ---- 決定睡多久 ----
         let mut wait = if smtc.is_some() { SMTC_TICK } else { WEB_IDLE };
+        if np.as_ref().is_none_or(|t| t.source == "web") {
+            wait = wait.min(web_next.saturating_duration_since(Instant::now()) + Duration::from_millis(20));
+        }
         if config::now_secs() < sp.rate_limited_until() {
             *shared.rate_limited_until.lock().unwrap() = sp.rate_limited_until();
             wait = wait.max(POLL_BLOCKED);
@@ -650,7 +682,7 @@ fn from_web(sp: &mut Spotify, shared: &Arc<Shared>) -> Option<NowPlaying> {
 /// 中間跳過的那幾首就不抓了；抓完之後歌已經換掉的話也不寫回去。
 fn spawn_lyrics(cfg: &Config, paths: &Paths, shared: &Arc<Shared>) -> Sender<NowPlaying> {
     let (tx, rx) = std::sync::mpsc::channel::<NowPlaying>();
-    let cfg = cfg.clone();
+    let mut cfg = cfg.clone();
     let mut fetcher = lyrics::Fetcher::new(paths.lyrics.clone());
     let shared = shared.clone();
     std::thread::Builder::new()
@@ -660,6 +692,8 @@ fn spawn_lyrics(cfg: &Config, paths: &Paths, shared: &Arc<Shared>) -> Sender<Now
                 while let Ok(newer) = rx.try_recv() {
                     t = newer;
                 }
+                // cfg 是啟動時的副本；簡轉繁在設定裡切換後要跟著畫面（zh::enabled）走
+                cfg.lyrics_traditional = crate::zh::enabled();
                 let got = fetcher.fetch(&cfg, &t.id, &t.artist, &t.title, &t.album, t.duration_ms, None);
                 crate::alignrec::lyrics(&t, &got);
                 crate::align::lyrics(&t.id, &got);

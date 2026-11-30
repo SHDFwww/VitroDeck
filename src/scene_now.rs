@@ -107,6 +107,10 @@ pub struct PvIn<'a> {
     /// 設定的「唱到才出現的字」（v2）：還沒唱到的字不先擺出來
     pub word: bool,
     pub bands: [f32; 5],
+    /// 設定的「翻譯字幕」（v2）：還要歌詞頁的「顯示翻譯」開著
+    pub caption: bool,
+    /// 設定視窗「PV」分頁的取捨
+    pub tw: crate::pv::Tweak,
     /// 這一幀演出層畫完先存起來：v2 下一幀要換一份歌詞了（[`crate::pv::Pv::freeze`]）
     pub freeze: bool,
 }
@@ -336,11 +340,12 @@ pub fn render_with(
             title: p.title,
             artist: p.artist,
             duration: p.duration,
-            trans: now.show_trans,
+            trans: now.show_trans && p.caption,
             spec: p.spec,
             geo: p.geo,
             word: p.word,
             bands: p.bands,
+            tw: p.tw,
         });
         // v2 換一份歌詞：換之前那一幀存起來，換之後疊在演出上面淡掉（左欄與磨砂不在裡面）
         if p.freeze {

@@ -848,7 +848,7 @@ impl Mini {
 
         match &mut self.out {
             Out::Layered(lay) => {
-                let rgba = target.read_rgba(gpu);
+                let rgba = target.read_rgba(gpu)?;
                 lay.present(&rgba, w, h, None)?;
             }
             Out::Dwm { surface, config, blit } => {

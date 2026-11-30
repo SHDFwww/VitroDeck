@@ -212,10 +212,12 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     }
     if (kind > 4.5) {
         let f = max(in.i_radius.x, 1.0);
-        alpha = alpha * smoothstep(half.x, half.x - f, in.local.x);
+        // smoothstep 的兩端要由小到大（反過來在規格上是未定義），用 1 - 正向的
+        alpha = alpha * (1.0 - smoothstep(half.x - f, half.x, in.local.x));
     } else if (kind > 3.5) {
         rgb = vinyl(in.local, half.x);
-        alpha = 1.0;
+        // 照顏色的 alpha（預設 1），淡入淡出（set_fx）才作用得到唱片
+        alpha = in.i_color.a;
     }
 
     // ---- 外框 ----

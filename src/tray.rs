@@ -42,6 +42,8 @@ struct State {
     on_cmd: Box<dyn Fn(Cmd)>,
     menu: Box<dyn Fn() -> Vec<Item>>,
     icon: HICON,
+    /// 是 LoadImageW 自己載的（要 DestroyIcon）；退回系統圖示時是共用的，不能釋放
+    own_icon: bool,
     taskbar_created: u32,
 }
 
@@ -78,11 +80,16 @@ pub fn start(
             return;
         }
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        // GetMessageW 出錯回 -1，as_bool() 會當成 true 而原地空轉；只有 > 0 才是收到訊息
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        ST.with(|s| s.borrow_mut().take());
+        if let Some(st) = ST.with(|s| s.borrow_mut().take())
+            && st.own_icon
+        {
+            let _ = DestroyIcon(st.icon);
+        }
     });
     spawned.is_ok() && rx.recv().unwrap_or(false)
 }
@@ -124,12 +131,11 @@ unsafe fn create(on_cmd: Box<dyn Fn(Cmd)>, menu: Box<dyn Fn() -> Vec<Item>>) -> 
         };
         // exe 裡嵌的圖示（build.rs 的 winresource，資源編號 1），小圖示的尺寸
         let (cx, cy) = (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
-        let icon = LoadImageW(Some(hinst), PCWSTR(1 as _), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR)
-            .map(|h| HICON(h.0))
-            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
-            .unwrap_or_default();
+        let own = LoadImageW(Some(hinst), PCWSTR(1 as _), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR).map(|h| HICON(h.0));
+        let own_icon = own.is_ok();
+        let icon = own.or_else(|_| LoadIconW(None, IDI_APPLICATION)).unwrap_or_default();
         let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
-        ST.with(|s| *s.borrow_mut() = Some(State { on_cmd, menu, icon, taskbar_created }));
+        ST.with(|s| *s.borrow_mut() = Some(State { on_cmd, menu, icon, own_icon, taskbar_created }));
         *TRAY.lock().unwrap() = Some(Handle { hwnd: hwnd.0 as isize, tip: "VitroDeck".into() });
         if !notify(hwnd, NIM_ADD) {
             *TRAY.lock().unwrap() = None;

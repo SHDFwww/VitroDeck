@@ -59,8 +59,10 @@ pub fn norm_name(s: &str) -> String {
     }
 
     // 「 - remastered …」這類後綴：找最後一個破折號，看後面第一個詞是不是版本字
-    if let Some(pos) = out.rfind(['-', '–']) {
-        let tail = out[pos + 1..].trim_start().to_lowercase();
+    // 「–」（en dash）在 UTF-8 佔 3 bytes，切的位置要用 rsplit_once 給的，不能 pos + 1
+    if let Some((head, tail)) = out.rsplit_once(['-', '–']) {
+        let pos = head.len();
+        let tail = tail.trim_start();
         let first_word: String =
             tail.chars().take_while(|c| c.is_alphanumeric()).collect();
         if SUFFIXES.contains(&first_word.as_str()) {
@@ -294,4 +296,18 @@ fn search_album(
         }
     }
     Ok(Some(exact[0].clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::norm_name;
+
+    #[test]
+    fn en_dash_suffix() {
+        // 以前在「–」後面 +1 byte 切字串，直接 panic
+        assert_eq!(norm_name("Album – Remastered"), "album");
+        assert_eq!(norm_name("Pt. 1 – Intro"), "pt.1–intro");
+        assert_eq!(norm_name("–"), "–");
+        assert_eq!(norm_name("Album - Live"), "album");
+    }
 }

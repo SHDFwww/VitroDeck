@@ -412,7 +412,11 @@ impl QuadRenderer {
                 ],
             });
             pass.set_bind_group(1, &bind, &[]);
-            pass.draw(0..6, b.start..b.start + b.count);
+            // 這一幀超過容量的部分不畫（緩衝區下一幀 begin 才會長大）；畫下去是越界、整個程式當掉
+            let end = (b.start + b.count).min(self.capacity as u32);
+            if b.start < end {
+                pass.draw(0..6, b.start..end);
+            }
         }
         self.flushed = self.batches.len();
         self.break_batch = true;
@@ -422,8 +426,10 @@ impl QuadRenderer {
     /// 錄製順序無所謂 —— buffer 寫入本來就是在命令執行前才套用的。
     pub fn upload(&self, gpu: &Gpu, width: u32, height: u32) {
         if !self.quads.is_empty() {
+            // 同 flush：只寫得下容量內的，多的這一幀丟掉
+            let n = self.quads.len().min(self.capacity as usize);
             gpu.queue
-                .write_buffer(&self.instances, 0, bytemuck::cast_slice(&self.quads));
+                .write_buffer(&self.instances, 0, bytemuck::cast_slice(&self.quads[..n]));
         }
         // 頂點座標是邏輯像素，所以這裡給邏輯解析度；fwidth 量的是實體像素，抗鋸齒仍是一個實體像素寬
         let (lw, lh) = crate::gfx::logical(width, height);

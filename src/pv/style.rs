@@ -39,6 +39,27 @@ pub const LOOKS: [Look; 10] =
     [Look::Neon, Look::Paper, Look::Impact, Look::Glitch, Look::Drift, Look::Type, Look::Pop, Look::Sign, Look::Cinema, Look::Retro];
 
 impl Look {
+    /// 設定檔裡的寫法（跟 `VITRO_PV_LOOK` 一樣）
+    pub fn key(self) -> &'static str {
+        match self {
+            Look::Neon => "neon",
+            Look::Paper => "paper",
+            Look::Impact => "impact",
+            Look::Glitch => "glitch",
+            Look::Drift => "drift",
+            Look::Type => "type",
+            Look::Pop => "pop",
+            Look::Sign => "sign",
+            Look::Cinema => "cinema",
+            Look::Retro => "retro",
+        }
+    }
+
+    /// 認不得（含 `auto`）就是 `None`，照段落自動換
+    pub fn parse(s: &str) -> Option<Look> {
+        LOOKS.iter().copied().find(|l| l.key().eq_ignore_ascii_case(s.trim()))
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Look::Neon => "霓虹",
@@ -583,6 +604,27 @@ impl Style {
         self.band_ink = c(0.97, ch.min(0.01), h, 1.0);
         self.line = c(0.82, ch.min(0.07), h, 1.0);
         self.vig = [0.0; 3];
+        self
+    }
+
+    /// 套上設定視窗「PV」分頁的取捨：關掉的效果歸零，動態強度乘在晃動、色差、閃光、拍點縮放上
+    pub fn trimmed(mut self, tw: &super::Tweak) -> Self {
+        if !tw.grain {
+            self.grain = 0.0;
+        }
+        if !tw.vignette {
+            self.vignette = 0.0;
+        }
+        if !tw.fx {
+            self.sparks = false;
+            self.shine = 0.0;
+            self.bokeh = 0.0;
+            self.leaks = false;
+        }
+        self.shake *= tw.motion;
+        self.chroma *= tw.motion;
+        self.flash *= tw.motion;
+        self.pump *= tw.motion;
         self
     }
 

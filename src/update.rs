@@ -292,7 +292,9 @@ fn download(url: &str, dest: &Path, done: &Arc<AtomicU64>, total: &Arc<AtomicU64
     let real = probe.url().to_string();
     let size = (probe.status().as_u16() == 206)
         .then(|| probe.headers().get("content-range")?.to_str().ok()?.rsplit('/').next()?.parse::<u64>().ok())
-        .flatten();
+        .flatten()
+        // 總長 0 的話分段的 step 是 0，step_by(0) 會當掉；當成不支援分段，走單線
+        .filter(|&n| n > 0);
     drop(probe);
 
     match size {
