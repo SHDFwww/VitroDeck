@@ -141,6 +141,19 @@ fn unix_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
+/// 這一輪最多睡多久（有新狀態送來會提早醒）
+fn nap(now: Instant, dirty: bool, connected: bool, next_alive: Instant, next_try: Instant, last_send: Option<Instant>) -> Duration {
+    let wake = match (dirty, connected) {
+        // 沒連線也沒東西要送：`next_alive` 只有連著時才會往後推，照它睡的話過了 15 秒就一直睡 0 秒、
+        // 吃滿一顆核心（開起來還沒播過歌就是這樣）
+        (false, false) => return ALIVE,
+        (false, true) => next_alive,
+        (true, false) => next_try,
+        (true, true) => last_send.map_or(now, |t| t + GAP),
+    };
+    wake.saturating_duration_since(now)
+}
+
 /// 背景執行緒：連管道、照節奏送、Discord 重開時補送。`Presence` 被丟掉（設定關掉）就清空狀態離開
 fn run(rx: Receiver<Option<Activity>>) {
     let mut conn: Option<Conn> = None;
@@ -152,14 +165,7 @@ fn run(rx: Receiver<Option<Activity>>) {
     let mut marker = Marker(None);
     loop {
         let now = Instant::now();
-        let wake = if !dirty {
-            next_alive
-        } else if conn.is_none() {
-            next_try
-        } else {
-            last_send.map_or(now, |t| t + GAP)
-        };
-        match rx.recv_timeout(wake.saturating_duration_since(now)) {
+        match rx.recv_timeout(nap(now, dirty, conn.is_some(), next_alive, next_try, last_send)) {
             Ok(a) => {
                 want = a;
                 while let Ok(a) = rx.try_recv() {
@@ -447,6 +453,21 @@ mod tests {
         m.set(true);
         drop(m);
         assert!(!exists());
+    }
+
+    /// 開起來還沒播過歌：沒東西要送、也沒連過 Discord，過了第一次該看管道的時間之後不能一直睡 0 秒
+    #[test]
+    fn 沒連線又沒事做時不空轉() {
+        let now = Instant::now();
+        let past = now - Duration::from_secs(1);
+        assert_eq!(nap(now, false, false, past, past, None), ALIVE);
+        // 其他情況照原本的
+        let later = now + Duration::from_secs(5);
+        assert_eq!(nap(now, false, true, later, past, None), Duration::from_secs(5));
+        assert_eq!(nap(now, false, true, past, past, None), Duration::ZERO);
+        assert_eq!(nap(now, true, false, past, later, None), Duration::from_secs(5));
+        assert_eq!(nap(now, true, true, past, past, None), Duration::ZERO);
+        assert_eq!(nap(now, true, true, past, past, Some(now)), GAP);
     }
 
     #[test]

@@ -27,10 +27,12 @@ pub const ASSET: &str = "VitroDeck.exe";
 /// 同時開幾條連線。台灣部分 ISP 連 GitHub 的單一連線常只剩幾十 KB/s，但限的是每條連線
 const PARTS: u64 = 16;
 
-/// 版本字串 → 前三段數字。`v2.0.1`、`2.0.1-rc` 都吃
-pub fn ver_tuple(s: &str) -> (u32, u32, u32) {
-    let mut it = s.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty()).map(|p| p.parse().unwrap_or(0));
-    (it.next().unwrap_or(0), it.next().unwrap_or(0), it.next().unwrap_or(0))
+/// 版本字串 → 前四段數字，沒寫的是 0。`v2.0.1`、`2.0.1-rc`、`2.1.0.1` 都吃
+pub fn ver_tuple(s: &str) -> [u32; 4] {
+    let s = s.trim().trim_start_matches(['v', 'V']);
+    let end = s.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(s.len());
+    let mut it = s[..end].split('.').map(|p| p.parse().unwrap_or(0));
+    std::array::from_fn(|_| it.next().unwrap_or(0))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -457,8 +459,12 @@ mod tests {
 
     #[test]
     fn 版本比較() {
-        assert_eq!(ver_tuple("v2.0.1"), (2, 0, 1));
-        assert_eq!(ver_tuple("2.1"), (2, 1, 0));
+        assert_eq!(ver_tuple("v2.0.1"), [2, 0, 1, 0]);
+        assert_eq!(ver_tuple("2.1"), [2, 1, 0, 0]);
+        assert_eq!(ver_tuple("2.0.1-rc1"), [2, 0, 1, 0]);
+        assert_eq!(ver_tuple(""), [0; 4]);
+        assert!(ver_tuple("v2.1.0.1") > ver_tuple("2.1.0"));
+        assert!(ver_tuple("2.1.1") > ver_tuple("2.1.0.1"));
         assert!(ver_tuple("v2.0.0") > ver_tuple("1.0.4"));
         assert!(ver_tuple("1.0.4") < ver_tuple(crate::config::VERSION), "Rust 版必須比 Python 版新，不然會被更新回 Python 版");
     }

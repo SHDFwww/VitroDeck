@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 /// 跟 Cargo.toml 同一個。**一定要比 Python 版（1.0.x）大**：兩版共用同一個 release 管道，
 /// 比較小的話檢查更新會把自己「更新」回 Python 版（update.rs 有測試擋著）
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = env!("VITRO_VERSION");
 pub const GUIDE_URL: &str = "https://vitrodeck.shdf.work/";
 
 /// 跟 Python 版 `app.py` 的 `SCOPES` 一致。多出來的三個是播放清單與收藏歌曲

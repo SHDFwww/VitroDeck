@@ -1,6 +1,7 @@
 [package]
 name = "vitro"
-version = "2.1.0"
+# 四段的版號（2.1.0.1）Cargo 不收，寫成 2.1.0+1，`build.rs` 會換成點
+version = "2.1.0+1"
 edition = "2024"
 
 [workspace]
