@@ -256,13 +256,14 @@ pub struct Fx {
     pub label: bool,
     /// 整張（含標籤與磁頭）的濃度
     pub alpha: f32,
-    /// 只露左半邊的大唱片（`ui::art_big`）：磁頭換成左邊那支
-    pub big: bool,
+    /// 只露左半邊的大唱片（`ui::art_big`）用左邊那支磁頭：0 是右上那支、1 是左邊那支。
+    /// 中間（唱片正在兩個位置之間飛）前一支先淡掉、後一支才出來
+    pub big: f32,
 }
 
 impl Default for Fx {
     fn default() -> Self {
-        Self { disc_scale: 1.0, disc_alpha: 1.0, arm_alpha: 1.0, label: true, alpha: 1.0, big: false }
+        Self { disc_scale: 1.0, disc_alpha: 1.0, arm_alpha: 1.0, label: true, alpha: 1.0, big: 0.0 }
     }
 }
 
@@ -293,27 +294,32 @@ pub fn draw(quads: &mut QuadRenderer, v: &Vinyl, x: f32, y: f32, s: f32, art: &A
     quads.set_fx(fx.disc_alpha * fx.alpha, 0.0);
     quads.push(at(CX, CY, sp).color(rgb(0x7a7d85, 1.0)));
     quads.push(at(CX, CY, sp * 0.5).color(rgb(0x0b0b0e, 1.0)));
-    quads.set_fx(fx.arm_alpha * fx.alpha, 0.0);
 
     // 磁頭：先影子再本體。抬起時影子拉遠變淡、本體微微放大
     let l = v.lift.clamp(0.0, 1.0);
     let mix = |a: f32, b: f32| a + (b - a) * l;
     // 兩支的唱針在同一個半徑上，進度、換歌時擺動、暫停抬起都跟左欄那支一樣
-    let (rot, pivot, flip, size) =
-        if fx.big { (big_arm_for(radius_at(v.arm)), [BIG_PX, BIG_PY], -1.0, BIG_SCALE) } else { (v.arm, [PX, PY], 1.0, 1.0) };
-    let sh = Frame {
-        x,
-        y,
-        u,
-        rot,
-        scale: mix(1.0, 1.01) * size,
-        off: [mix(0.7, 2.2) * u * size, mix(1.1, 3.4) * u * size],
-        pivot,
-        flip,
-    };
-    arm(quads, &sh, Some(mix(0.55, 0.32)));
-    let body = Frame { x, y, u, rot, scale: mix(1.0, 1.018) * size, off: [0.0, 0.0], pivot, flip };
-    arm(quads, &body, None);
+    let side = (1.0 - fx.big * 2.5, v.arm, [PX, PY], 1.0, 1.0);
+    let left = (1.0 - (1.0 - fx.big) * 2.5, big_arm_for(radius_at(v.arm)), [BIG_PX, BIG_PY], -1.0, BIG_SCALE);
+    for (a, rot, pivot, flip, size) in [side, left] {
+        if a <= 0.0 {
+            continue;
+        }
+        quads.set_fx(fx.arm_alpha * fx.alpha * a, 0.0);
+        let sh = Frame {
+            x,
+            y,
+            u,
+            rot,
+            scale: mix(1.0, 1.01) * size,
+            off: [mix(0.7, 2.2) * u * size, mix(1.1, 3.4) * u * size],
+            pivot,
+            flip,
+        };
+        arm(quads, &sh, Some(mix(0.55, 0.32)));
+        let body = Frame { x, y, u, rot, scale: mix(1.0, 1.018) * size, off: [0.0, 0.0], pivot, flip };
+        arm(quads, &body, None);
+    }
     quads.set_fx(1.0, 0.0);
 }
 

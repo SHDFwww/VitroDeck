@@ -2320,7 +2320,7 @@ impl App {
 
     /// 字型或字級倍率改了：每個 `Text` 下一次 `begin` 跟上；迷你視窗不常重畫，要叫它
     fn sync_font(&mut self) {
-        text::set_font(&self.cfg.font_latin, &self.cfg.font_cjk, self.cfg.font_scale);
+        text::set_font(&self.cfg.font_latin, &self.cfg.font_cjk, &self.cfg.font_pv, self.cfg.font_scale);
         if let Some(m) = self.mini.as_mut() {
             m.dirty = true;
         }
@@ -2503,6 +2503,7 @@ impl App {
                         self.cfg.font_cjk = if key == text::default_font() { String::new() } else { key }
                     }
                     prefs::FontSlot::Latin => self.cfg.font_latin = key,
+                    prefs::FontSlot::Pv => self.cfg.font_pv = key,
                 }
                 self.sync_font();
                 self.save_cfg();
@@ -2769,7 +2770,8 @@ impl App {
         // 兩者的時間長度差很多（1.25s vs 0.34s），曲線也不一樣。
         let genie = self.view == View::Viz;
         let dur = if self.view == View::Now && !self.pv_want && self.fold_t.target() > 0.0 {
-            theme::dur::LEFT_FOLD
+            // 收起來時唱片要從左欄飛到右邊，慢一點才看得清楚；叫出來照舊，面板不要讓人等
+            if self.cfg.lyrics_disc && want < self.chrome_t { theme::dur::DISC_FLY } else { theme::dur::LEFT_FOLD }
         } else if !genie {
             BAR_SLIDE_S
         } else if want > self.chrome_t {
@@ -4293,7 +4295,8 @@ impl App {
             // 一般歌詞頁的左欄：剛換歌先放出來讓人看是哪首（跟 PV 退回來待的時間一樣），沒歌詞可看就一直放著
             let fold = if self.cfg.lyrics_fold && has_text && since >= pv::HOLD_S { 1.0 } else { 0.0 };
             if self.view == View::Now {
-                self.fold_t.set(fold);
+                let dur = if self.cfg.lyrics_disc && fold > 0.0 { theme::dur::DISC_FLY } else { theme::dur::LEFT_FOLD };
+                self.fold_t.set_eased(fold, dur, anim::EASE);
             } else {
                 self.fold_t.jump(fold);
             }
@@ -5984,7 +5987,7 @@ fn run(
     let paths = config::Paths::discover();
     let cfg = config::Config::load(&paths.config);
     theme::set_mode(theme::Appearance::parse(&cfg.appearance).resolve());
-    text::set_font(&cfg.font_latin, &cfg.font_cjk, cfg.font_scale);
+    text::set_font(&cfg.font_latin, &cfg.font_cjk, &cfg.font_pv, cfg.font_scale);
     apply_language(&cfg.language, cfg.lyrics_traditional);
     gfx::set_ui_zoom(cfg.ui_scale);
     hub::set_on(cfg.browse);

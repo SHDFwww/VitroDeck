@@ -205,6 +205,8 @@ pub struct Config {
     pub font_cjk: String,
     /// 英文、數字與半形標點用的字型。空字串＝跟中文字型一樣。Rust 版才有
     pub font_latin: String,
+    /// 文字 PV 用的字型，中英文都用它。空字串＝跟一般文字一樣（上面兩個）。Rust 版才有
+    pub font_pv: String,
     /// 字級倍率（0.8～1.5）：手寫體之類字面小的字型調大用，迷你視窗也跟。Rust 版才有
     #[serde(serialize_with = "f32_short")]
     pub font_scale: f32,
@@ -312,6 +314,7 @@ impl Default for Config {
             accent_follow: true,
             font_cjk: String::new(),
             font_latin: String::new(),
+            font_pv: String::new(),
             font_scale: 1.0,
             ui_scale: 1.0,
             lyrics_pv: false,

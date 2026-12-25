@@ -12,7 +12,7 @@
 //! `VITRO_PV_INTRO=毫秒` 把整份歌詞往後推（拉長前奏）、`VITRO_PV_BREAK=毫秒` 在第 8 句後面多空一段間奏，看沒字時的流光。
 //! `VITRO_PV_MIX=進,退`（毫秒，退可省略）：在那個時間點從一般歌詞頁換進 PV、再退回去，看進出的轉場。
 //! `VITRO_PV_SWAP=切,到`（毫秒，v2）：在「切」切到第二首（從頭開始、歌詞還沒到，只演曲名卡），「到」歌詞到了，看換歌接著演。
-//! `VITRO_PV_V2=1` 拍文字PV_v2。`VITRO_FONT`、`VITRO_FONT_LATIN`、`VITRO_FONT_SCALE` 換字型（同 `--shot` 其他場景）。
+//! `VITRO_PV_V2=1` 拍文字PV_v2。`VITRO_FONT`、`VITRO_FONT_LATIN`、`VITRO_FONT_PV`（只有 PV）、`VITRO_FONT_SCALE` 換字型（同 `--shot` 其他場景）。
 //! `VITRO_TRANS=1` 打開「顯示翻譯」（示範歌詞每句都有自己寫的翻譯）。示範曲在最後一句後面留 15 秒尾奏（看片尾曲名卡）。
 //! `VITRO_PV_GEO=1` 打開 v2 的背景幾何圖形（五個頻段照錄音量到的大小假造，每拍跳一下）。
 
@@ -37,6 +37,7 @@ pub fn run(path: &Path, width: u32, height: u32, scene: &str) -> anyhow::Result<
     crate::text::set_font(
         &std::env::var("VITRO_FONT_LATIN").unwrap_or_default(),
         &std::env::var("VITRO_FONT").unwrap_or_default(),
+        &std::env::var("VITRO_FONT_PV").unwrap_or_default(),
         std::env::var("VITRO_FONT_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0),
     );
     let v2 = std::env::var_os("VITRO_PV_V2").is_some();
@@ -72,12 +73,20 @@ pub fn run(path: &Path, width: u32, height: u32, scene: &str) -> anyhow::Result<
         let a = it.next()?;
         Some((a, it.next().unwrap_or(i64::MAX).max(a)))
     });
-    // 一般歌詞頁的流動背景、左欄收起來多少、放大唱片（`VITRO_DISC=1`），配 `VITRO_PV_MIX` 看換過去的途中
+    // 一般歌詞頁的流動背景、左欄收起來多少、放大唱片（`VITRO_DISC=1`）、唱片模式（`VITRO_VINYL=1`），配 `VITRO_PV_MIX` 看換過去的途中
     let flow = std::env::var("VITRO_FLOW").ok().and_then(|v| v.parse().ok());
     let fold: f32 = std::env::var("VITRO_FOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
     let hues = std::env::var("VITRO_ART").ok().and_then(|p| std::fs::read(p).ok())
         .and_then(|b| crate::mini::small_pixels(&b))
         .map_or(crate::scene_now::HUES_NONE, |px| crate::scene_now::hues(&px));
+    // `VITRO_VINYL=1`：唱片模式（唱針走到三成）
+    let vinyl = std::env::var("VITRO_VINYL").is_ok_and(|v| v == "1").then(|| {
+        let mut v = crate::vinyl::Vinyl::default();
+        for _ in 0..300 {
+            v.step(1.0 / 60.0, true, true, 0.3, 3.0);
+        }
+        v
+    });
     let empty = Lyrics::default();
     let base = Instant::now();
 
@@ -102,7 +111,7 @@ pub fn run(path: &Path, width: u32, height: u32, scene: &str) -> anyhow::Result<
             tools: crate::ui::Tools { liked: Some(false), volume: Some(62), vol_locked: false },
             vol_drag: false,
             seek_drag: false,
-            vinyl: None,
+            vinyl: vinyl.as_ref(),
             big: std::env::var_os("VITRO_DISC").is_some(),
             flow: flow.map(|t: f64| crate::scene_now::Flow { t, hues }),
             bg_prev: None,

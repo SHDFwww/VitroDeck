@@ -505,11 +505,12 @@ impl Pv {
         Some((g.view.clone(), 1.0 - smooth01(t), 1.0 + 0.03 * ease_out(t)))
     }
 
-    /// 換歌、換歌詞、換大小或風格就重新規劃，回傳這首的種子
-    fn sync_plan(&mut self, ly: &Lyrics, track: &str, look: Option<Look>, v2: bool, w: f32, h: f32) -> u64 {
+    /// 換歌、換歌詞、換大小、換風格或換字型就重新規劃，回傳這首的種子
+    #[allow(clippy::too_many_arguments)]
+    fn sync_plan(&mut self, text: &Text, ly: &Lyrics, track: &str, look: Option<Look>, v2: bool, w: f32, h: f32) -> u64 {
         // 簡繁方向也算進去：換介面語言後字形要重排
-        let key = format!("{}|{}|{}|{}|{}x{}|{:?}|{}|{:?}", track, ly.source, ly.provider, ly.synced.len(), w as u32, h as u32, look, v2,
-                          crate::zh::mode());
+        let key = format!("{}|{}|{}|{}|{}x{}|{:?}|{}|{:?}|{:?}", track, ly.source, ly.provider, ly.synced.len(), w as u32, h as u32, look, v2,
+                          crate::zh::mode(), text.pv_fonts());
         let seed = hash(track);
         if key != self.cache_for {
             self.cache_for = key;
@@ -530,7 +531,7 @@ impl Pv {
             return;
         }
         let (w, h) = gfx::logical(size.0, size.1);
-        let seed = self.sync_plan(ly, track, look, v2, w, h);
+        let seed = self.sync_plan(text, ly, track, look, v2, w, h);
         let Some(c) = crate::scene_now::current_line(ly, ms) else { return };
         self.lines.retain(|&k, _| k + 2 >= c && k <= c + 1);
         for i in c..=c + 1 {
@@ -580,7 +581,7 @@ impl Pv {
         seg::keep();
         let (w, h) = gfx::logical(target.width, target.height);
         let ly = inp.lyrics;
-        let seed = self.sync_plan(ly, inp.track, inp.look, inp.v2, w, h);
+        let seed = self.sync_plan(text, ly, inp.track, inp.look, inp.v2, w, h);
         self.atlas.begin();
         let ms = inp.ms;
 

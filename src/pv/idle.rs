@@ -30,7 +30,7 @@ pub fn spec_from(bins: &[f32]) -> [f32; SPEC] {
     })
 }
 
-/// 曲名卡的字（排過版的歌名、歌手），換歌才重排
+/// 曲名卡的字（排過版的歌名、歌手），換歌、換字型才重排
 #[derive(Default)]
 pub struct Card {
     key: String,
@@ -40,7 +40,7 @@ pub struct Card {
 
 impl Card {
     fn sync(&mut self, text: &mut Text, title: &str, artist: &str) {
-        let key = format!("{title}\u{1}{artist}");
+        let key = format!("{title}\u{1}{artist}\u{1}{:?}", text.pv_fonts());
         if key == self.key {
             return;
         }

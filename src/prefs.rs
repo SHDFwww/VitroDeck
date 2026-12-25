@@ -151,6 +151,8 @@ pub enum Hit {
 pub enum FontSlot {
     Cjk,
     Latin,
+    /// 文字 PV（中英文都用它）
+    Pv,
 }
 
 impl FontSlot {
@@ -159,7 +161,13 @@ impl FontSlot {
         match self {
             FontSlot::Cjk => Item::FontCjk,
             FontSlot::Latin => Item::FontLatin,
+            FontSlot::Pv => Item::FontPv,
         }
+    }
+
+    /// 這一列的按鈕打開哪份清單，不是字型的列是 `None`
+    fn of(it: Item) -> Option<Self> {
+        [FontSlot::Cjk, FontSlot::Latin, FontSlot::Pv].into_iter().find(|s| s.item() == it)
     }
 }
 
@@ -167,7 +175,7 @@ impl FontSlot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Edit(Item, Edit),
-    /// 在字型清單選了一個字型（家族名；英文字型的空字串是「跟中文字型一樣」）
+    /// 在字型清單選了一個字型（家族名；英文字型的空字串是「跟中文字型一樣」，文字 PV 的是「跟一般文字一樣」）
     Font(FontSlot, String),
     /// 滑桿放開了。介面大小拖曳中不套用（視窗會跟著縮放、滑桿在游標底下跑掉），放開才套
     DragEnd(Item),
@@ -191,7 +199,7 @@ pub struct Ui {
     /// 鍵盤焦點在哪一項；`focus_visible` 是最後一次操作用的是鍵盤（滑鼠點過就不畫焦點環）
     pub focus: Option<Item>,
     pub focus_visible: bool,
-    /// 字型清單開著（顯示頁「中文字型」「英文字型」那列的按鈕打開的子頁，蓋掉整個內容欄）
+    /// 字型清單開著（顯示頁「中文字型」「英文字型」「文字 PV 字型」那列的按鈕打開的子頁，蓋掉整個內容欄）
     pub fonts: Option<FontSlot>,
     pub fonts_scroll: f32,
     /// 下一幀把選中的字型捲到中間（剛打開清單時）
@@ -295,8 +303,10 @@ pub fn paint(p: &mut Paint, w: f32, h: f32, ui: &Ui, an: &mut Anims, ctx: &Ctx) 
     // 那一邊還有內容才出現，而且跟著捲動量慢慢長出來
     let scroll = ui.scroll();
     let left = side.x + side.w;
-    // 字型清單的頂端有一塊不捲的，淡出的邊在它下緣
-    edge_fade(p, left, w, lay.sticky_h, (scroll / win::EDGE_FADE).clamp(0.0, 1.0), true);
+    // 字型清單的上緣在 `font_list` 裡畫（要墊在頂端固定的那塊底下）
+    if ui.fonts.is_none() {
+        edge_fade(p, left, w, 0.0, (scroll / win::EDGE_FADE).clamp(0.0, 1.0), true);
+    }
     edge_fade(p, left, w, h, ((max - scroll) / win::EDGE_FADE).clamp(0.0, 1.0), false);
 
     // ---- 捲軸：內容比視窗高才畫
@@ -536,13 +546,15 @@ fn page_rows(p: &mut Paint, w: f32, top: f32, ui: &Ui, an: &mut Anims, ctx: &Ctx
     lay.content_h = y - top - win::GROUP_GAP + win::PAD;
 }
 
-/// 按鈕列的按鈕。字型那兩列寫目前的字型（太長的在按鈕裡捲）
+/// 按鈕列的按鈕。字型那幾列寫目前的字型（太長的在按鈕裡捲）
 fn row_button(p: &mut Paint, it: Item, ctx: &Ctx) -> Btn {
     let cfg = ctx.cfg;
     match it {
         Item::FontCjk => Btn::new(&p.text.family_name(&cfg.font_cjk), Kind::Normal),
         Item::FontLatin if cfg.font_latin.is_empty() => Btn::new(tr(SAME_AS_CJK), Kind::Normal),
         Item::FontLatin => Btn::new(&p.text.family_name(&cfg.font_latin), Kind::Normal),
+        Item::FontPv if cfg.font_pv.is_empty() => Btn::new(tr(SAME_AS_TEXT), Kind::Normal),
+        Item::FontPv => Btn::new(&p.text.family_name(&cfg.font_pv), Kind::Normal),
         _ => ctx.button(it),
     }
 }
@@ -581,6 +593,8 @@ type FontGroup<'a> = (&'a str, Vec<(String, String)>);
 
 /// 英文字型清單第一項，與英文字型沒指定時按鈕上寫的字
 const SAME_AS_CJK: &str = tk("跟中文字型一樣");
+/// 同上，文字 PV 字型的
+const SAME_AS_TEXT: &str = tk("跟一般文字一樣");
 
 /// 預覽框的三行字：標題級（粗）、內文級、說明級
 const PREVIEW: [(&str, theme::Type, u16, f32); 3] = [
@@ -630,7 +644,8 @@ fn font_list(p: &mut Paint, w: f32, h: f32, top: f32, ui: &Ui, cfg: &Config, slo
     let cjk_now = if cfg.font_cjk.is_empty() { default_font } else { cfg.font_cjk.as_str() };
     let fams = p.text.families().to_vec();
 
-    // 清單的分組：(標題, [(家族名, 顯示名稱)])。英文字型的空字串是「跟中文字型一樣」
+    // 清單的分組：(標題, [(家族名, 顯示名稱)])。英文字型的空字串是「跟中文字型一樣」，
+    // 文字 PV 的是「跟一般文字一樣」；PV 中英文都用同一個，所以只列有中文字的
     let pick = |f: fn(&crate::text::FontFamily) -> bool| -> Vec<(String, String)> {
         fams.iter().filter(|x| f(x)).map(|x| (x.key.clone(), x.name.clone())).collect()
     };
@@ -643,6 +658,10 @@ fn font_list(p: &mut Paint, w: f32, h: f32, top: f32, ui: &Ui, cfg: &Config, slo
                 (tr("英文字型"), pick(|f| f.latin && !f.cjk)),
                 (tr("中文字型（也有英文字）"), pick(|f| f.latin && f.cjk)),
             ],
+        ),
+        FontSlot::Pv => (
+            cfg.font_pv.as_str(),
+            vec![("", vec![(String::new(), tr(SAME_AS_TEXT).to_string())]), (tr("中文字型"), pick(|f| f.cjk))],
         ),
     };
 
@@ -701,7 +720,7 @@ fn font_list(p: &mut Paint, w: f32, h: f32, top: f32, ui: &Ui, cfg: &Config, slo
             }
             let is_default = match slot {
                 FontSlot::Cjk => key == default_font,
-                FontSlot::Latin => key.is_empty(),
+                FontSlot::Latin | FontSlot::Pv => key.is_empty(),
             };
             // 名字右邊留給「預設」與勾
             let mut name_right = right - ctl::CHECK - 12.0;
@@ -712,7 +731,7 @@ fn font_list(p: &mut Paint, w: f32, h: f32, top: f32, ui: &Ui, cfg: &Config, slo
                 p.text.push(tag, right - ctl::CHECK - 12.0 - tw, text_top(cy, ty::CAPTION.line), ty::CAPTION.size,
                             ty::CAPTION.line, theme::ink(0.5), 400, None, Some(clip));
             }
-            // 名字用它自己的字型畫；「跟中文字型一樣」用現在的中文字型。太長的來回捲
+            // 名字用它自己的字型畫；空字串那項用現在的中文字型。太長的來回捲
             let own = if key.is_empty() { cjk_now } else { key.as_str() };
             let x = r.x + ctl::ROW_PAD;
             wd::marquee(p, name, x, text_top(cy, ty::BODY_S.line), name_right - x, ty::BODY_S, theme::ink(0.92), 400,
@@ -724,6 +743,8 @@ fn font_list(p: &mut Paint, w: f32, h: f32, top: f32, ui: &Ui, cfg: &Config, slo
 
     // ---- 頂端那塊畫在清單上面：先鋪底色蓋掉捲上去的列（字另外用裁切框擋）
     let left = win::SIDE_INSET + win::SIDE_W;
+    // 清單捲上去的淡出，邊在那塊的下緣。它往上蓋得很高，要先畫，不然返回鈕與預覽框的底會被蓋掉
+    edge_fade(p, left, w, lay.sticky_h, (ui.scroll() / win::EDGE_FADE).clamp(0.0, 1.0), true);
     p.quads.push(Quad::new(left, 0.0, w - left, lay.sticky_h).color(theme::window_bg()));
     let back = Rect::new(gx, head_cy - ctl::BTN_H * 0.5, ctl::BTN_H, ctl::BTN_H);
     let st = State { hot: ui.hot == Some(Hit::Back), down: ui.down == Some(Hit::Back) && ui.hot == Some(Hit::Back), ..Default::default() };
@@ -731,11 +752,16 @@ fn font_list(p: &mut Paint, w: f32, h: f32, top: f32, ui: &Ui, cfg: &Config, slo
     lay.hits.push((Hit::Back, back));
     p.text.push(slot.item().label(), back.x + back.w + 12.0, text_top(head_cy, ty::TITLE.line), ty::TITLE.size,
                 ty::TITLE.line, theme::fg(), 600, None, None);
-    // 滑鼠停著的字型先預覽，還沒套用
+    // 滑鼠停著的字型先預覽，還沒套用。文字 PV 的字型不是介面在用的，沒停著也要指定才看得到
+    if slot == FontSlot::Pv && hover_key.is_none() && fams.iter().any(|f| f.key == cfg.font_pv) {
+        hover_key = Some(cfg.font_pv.clone());
+    }
     let latin_now = if cfg.font_latin.is_empty() { None } else { Some(cfg.font_latin.as_str()) };
     let fonts = hover_key.as_deref().map(|k| match slot {
         FontSlot::Cjk => (latin_now.unwrap_or(k), k),
         FontSlot::Latin => (if k.is_empty() { cjk_now } else { k }, cjk_now),
+        FontSlot::Pv if k.is_empty() => (latin_now.unwrap_or(cjk_now), cjk_now),
+        FontSlot::Pv => (k, k),
     });
     preview(p, &pr, fonts);
 }
@@ -1125,9 +1151,10 @@ impl Prefs {
                 }
                 match down {
                     // 字型那列的按鈕在這個視窗裡開子頁，不用交給主程式
-                    Some(Hit::Ctrl(Item::FontCjk)) => self.open_fonts(FontSlot::Cjk),
-                    Some(Hit::Ctrl(Item::FontLatin)) => self.open_fonts(FontSlot::Latin),
-                    Some(Hit::Ctrl(it)) => return Some(Action::Edit(it, Edit::Press)),
+                    Some(Hit::Ctrl(it)) => match FontSlot::of(it) {
+                        Some(slot) => self.open_fonts(slot),
+                        None => return Some(Action::Edit(it, Edit::Press)),
+                    },
                     Some(Hit::Back) => self.close_fonts(),
                     Some(Hit::Close) => return Some(Action::Close),
                     Some(Hit::Aux(_)) => return Some(Action::Notes),
@@ -1241,8 +1268,8 @@ impl Prefs {
                 let it = self.ui.focus.filter(|it| !it.disabled(cfg))?;
                 self.ui.focus_visible = true;
                 self.dirty = true;
-                if it == Item::FontCjk || it == Item::FontLatin {
-                    self.open_fonts(if it == Item::FontCjk { FontSlot::Cjk } else { FontSlot::Latin });
+                if let Some(slot) = FontSlot::of(it) {
+                    self.open_fonts(slot);
                 } else if matches!(it.control(), Control::Switch | Control::Button) {
                     return Some(Action::Edit(it, Edit::Press));
                 }

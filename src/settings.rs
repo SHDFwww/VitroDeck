@@ -60,6 +60,8 @@ pub enum Item {
     FontCjk,
     /// 按鈕：打開英文字型清單。只在設定視窗
     FontLatin,
+    /// 按鈕：打開文字 PV 的字型清單。只在設定視窗，而且文字 PV 開著才出現
+    FontPv,
     /// 字級倍率。只在設定視窗
     FontScale,
     /// 介面倍率（主視窗與設定視窗）。只在設定視窗
@@ -216,6 +218,7 @@ impl Item {
             Item::AccentFollow => tr("強調色隨封面"),
             Item::FontCjk => tr("中文字型"),
             Item::FontLatin => tr("英文字型"),
+            Item::FontPv => tr("文字 PV 字型"),
             Item::FontScale => tr("字型大小"),
             Item::UiScale => tr("介面大小"),
             Item::LyricsPv => tr("文字 PV"),
@@ -358,6 +361,8 @@ impl Item {
             Item::FontCjk => cfg.font_cjk.clone(),
             Item::FontLatin if cfg.font_latin.is_empty() => tr("跟中文字型一樣").into(),
             Item::FontLatin => cfg.font_latin.clone(),
+            Item::FontPv if cfg.font_pv.is_empty() => tr("跟一般文字一樣").into(),
+            Item::FontPv => cfg.font_pv.clone(),
             Item::FontScale => format!("{:.0}%", cfg.font_scale * 100.0),
             Item::UiScale => format!("{:.0}%", cfg.ui_scale * 100.0),
             Item::FpsLimit if cfg.fps_limit == 0 => tr("跟隨螢幕").into(),
@@ -485,6 +490,7 @@ impl Item {
             Item::UiScale => cfg.ui_scale = zoom_of((zoom_step(cfg.ui_scale) as i32 + d).max(0) as usize),
             Item::FontCjk
             | Item::FontLatin
+            | Item::FontPv
             | Item::Device
             | Item::Refresh
             | Item::SpotifyStatus
@@ -526,7 +532,8 @@ impl Item {
             | Item::About
             | Item::MiniRecall
             | Item::FontCjk
-            | Item::FontLatin => Control::Button,
+            | Item::FontLatin
+            | Item::FontPv => Control::Button,
             _ => Control::Switch,
         }
     }
@@ -732,6 +739,7 @@ impl Item {
             Item::LyricsPvGeo | Item::LyricsPvWord | Item::LyricsPvCaption | Item::LyricsPvCards => !cfg.lyrics_pv_v2,
             Item::LyricsVerify | Item::LyricsWordFill => !cfg.lyrics_autoalign,
             Item::LyricsDisc => !cfg.lyrics_fold,
+            Item::FontPv => !cfg.lyrics_pv,
             _ => false,
         }
     }
@@ -836,7 +844,7 @@ impl Page {
                 ("", &[I::Language]),
                 (tk("封面流"), &[I::Sort, I::CoverScale]),
                 (tk("視窗"), &[I::StartFullscreen, I::Screen, I::F11One, I::F11Span, I::CloseToTray, I::TaskbarProgress, I::TaskbarTitle]),
-                (tk("文字與大小"), &[I::FontCjk, I::FontLatin, I::FontScale, I::UiScale]),
+                (tk("文字與大小"), &[I::FontCjk, I::FontLatin, I::FontPv, I::FontScale, I::UiScale]),
                 (tk("顏色"), &[I::Appearance, I::AccentFollow]),
                 (tk("進階"), &[I::FpsLimit]),
                 ]
@@ -892,7 +900,7 @@ mod tests {
         for it in ITEMS {
             assert_eq!(all.iter().filter(|x| *x == it).count(), 1, "{it:?}");
         }
-        assert_eq!(all.len(), ITEMS.len() + 34, "多出來的只有收起左側面板、放大唱片、流動背景、語言、外觀、強調色、叫回迷你視窗、兩個字型、字型大小、介面大小、文字 PV 與 PV 分頁共十四列、自動對齊、比對歌詞、逐句補逐字、更新率上限、工作列的進度、曲名、Discord、內建播放與線上瀏覽");
+        assert_eq!(all.len(), ITEMS.len() + 35, "多出來的只有收起左側面板、放大唱片、流動背景、語言、外觀、強調色、叫回迷你視窗、三個字型、字型大小、介面大小、文字 PV 與 PV 分頁共十四列、自動對齊、比對歌詞、逐句補逐字、更新率上限、工作列的進度、曲名、Discord、內建播放與線上瀏覽");
     }
 
     #[test]

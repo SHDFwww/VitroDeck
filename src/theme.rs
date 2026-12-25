@@ -874,6 +874,8 @@ pub mod dur {
     pub const BAR_SLIDE: f32 = 0.34;
     /// 一般歌詞頁的左欄自動收起／放出來：左欄先淡、歌詞再滑過去，兩段都要看得清楚
     pub const LEFT_FOLD: f32 = 0.6;
+    /// 開了「收起時放大唱片」時收起來的那趟：唱片要從左欄飛到右邊
+    pub const DISC_FLY: f32 = 0.9;
     /// 歌詞頁進出場（CSS `--view-anim`）
     pub const VIEW: f32 = 0.34;
     /// 通知列淡入淡出與停留

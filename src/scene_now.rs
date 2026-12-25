@@ -362,15 +362,40 @@ pub fn art_box(l: &ui::NowL, fh: f32, left: Option<f32>) -> ui::Rect {
 /// 封面流 ⇄ 歌詞頁的替身照這個飛。`big` 是大唱片那一格，沒有就給 `None`
 pub fn art_seen(l: &ui::NowL, fh: f32, big: Option<ui::Rect>, mix: f32, chrome: f32, fold: f32) -> ui::Rect {
     match big {
-        Some(b) if big_alpha(fold, mix) > 0.5 => b,
-        Some(_) => art_box(l, fh, (mix > 0.0).then(|| left_chrome(mix, chrome, 0.0))),
+        Some(b) => art_fly(l, fh, &b, mix, chrome, fold),
         None => art_box(l, fh, (mix > 0.0 || fold > 0.0).then(|| left_chrome(mix, chrome, fold))),
     }
 }
 
-/// 大唱片出來多少：左欄先淡掉（`fold` 的前半），它才跟歌詞一起滑出來
-fn big_alpha(fold: f32, mix: f32) -> f32 {
-    fold_slide(fold) * (1.0 - mix)
+/// 有大唱片時，那張唱片離右邊多近：0 在左邊（左欄或 PV 的左上角），1 在右邊的大位置
+fn fly(fold: f32, mix: f32) -> f32 {
+    fold * (1.0 - mix.min(1.0))
+}
+
+/// 有大唱片（`big`）時唱片這一刻在哪。從頭到尾只有一張：左欄收起來（`fold`）、收著的時候開關 PV（`mix`）
+/// 都是同一張在左邊與右邊之間飛。先往上緣走再往下彎，直直飛過去會從歌詞中間穿過
+fn art_fly(l: &ui::NowL, fh: f32, big: &ui::Rect, mix: f32, chrome: f32, fold: f32) -> ui::Rect {
+    let e = fly(fold, mix);
+    if e >= 1.0 {
+        return *big;
+    }
+    // 左邊那一端：左欄放著時從封面的位置慢慢縮到 PV 的左上角；收著時早早就定在左上角，弧線才不會被拉低
+    let m = mix + ((1.0 - (1.0 - mix.min(1.0)).powi(3)) - mix) * fold;
+    let a = art_box(l, fh, (mix > 0.0).then(|| left_chrome(m, chrome, 0.0)));
+    if e <= 0.0 {
+        return a;
+    }
+    let d = 1.0 - e;
+    let s = a.w + (big.w - a.w) * e;
+    let (m0, small) = ui::art_corner(fh);
+    let ctrl = (a.cx() + (big.cx() - a.cx()) * 0.8, m0 + small * 0.5);
+    let at = |p: f32, c: f32, q: f32| p * d * d + 2.0 * c * d * e + q * e * e;
+    ui::Rect::new(at(a.cx(), ctrl.0, big.cx()) - s * 0.5, at(a.cy(), ctrl.1, big.cy()) - s * 0.5, s, s)
+}
+
+/// 唱片從左欄飛到右邊時會從歌詞後面經過，那段歌詞先淡下去，過了再亮回來。回傳歌詞剩多少
+fn pass_dim(fold: f32) -> f32 {
+    1.0 - 0.7 * smooth((fold / 0.2).clamp(0.0, 1.0)) * smooth(((0.9 - fold) / 0.35).clamp(0.0, 1.0))
 }
 
 /// 左欄收起來時歌詞滑了多遠（0..1）
@@ -528,7 +553,7 @@ pub fn render(
     if flow.is_some() && left_a > 0.0 && theme::mode() == theme::Mode::Dark {
         quads.push(Quad::new(-2.0, -2.0, l.lyrics_x, fh + 4.0).fade_right(l.lyrics_x * 0.6).color(theme::scrim(0.3 * left_a * (1.0 - mix))));
     }
-    let mut art = |b: ui::Rect, a: f32, big: bool| match now.vinyl {
+    let mut art = |b: ui::Rect, a: f32, big: f32| match now.vinyl {
         _ if a <= 0.0 => {}
         Some(v) => crate::vinyl::draw(quads, v, b.x, b.y, b.w, &now.art, crate::vinyl::Fx { alpha: a, big, ..now.fx.vinyl() }),
         None if now.fx.hide_art => {}
@@ -540,19 +565,18 @@ pub fn render(
             quads.push_tex(if a < 1.0 { q.color(theme::tex(a)) } else { q }, &now.art);
         }
     };
-    // 收起來時唱片放大到右邊：左欄那張跟著左欄淡掉，大的從右邊滑進來。直接飛過去會橫越歌詞
+    // 收起來時唱片放大到右邊，從左欄飛過去
     let big = now.big.then(|| ui::art_big(fw, fh, now.vinyl.is_some())).flatten();
     if let Some(b) = big {
-        art(art_box(&l, fh, pv_on.then(|| left_chrome(mix, pv_chrome, 0.0))), 1.0 - (now.fold / 0.5).min(1.0) * (1.0 - mix), false);
-        let a = big_alpha(now.fold, mix);
-        art(ui::Rect::new(b.x + (1.0 - a) * 0.12 * fw, b.y, b.w, b.h), a, true);
+        art(art_fly(&l, fh, &b, mix, pv_chrome, now.fold), 1.0, fly(now.fold, mix));
     } else {
-        art(art_box(&l, fh, (pv_on || now.fold > 0.0).then_some(chrome)), 1.0, false);
+        art(art_box(&l, fh, (pv_on || now.fold > 0.0).then_some(chrome)), 1.0, 0.0);
     }
 
     let (ly_a, ly_dy) = now.fx.lyrics();
     // 換成 PV 的途中，一般的歌詞比 PV 漫過來早一點淡掉、往上飄一點（淡到一點點就不給點了）
     let (ly_a, ly_dy) = if pv_on { (ly_a * (1.0 - mix * 1.4).max(0.0), ly_dy - 24.0 * mix) } else { (ly_a, ly_dy) };
+    let ly_a = if big.is_some() { ly_a * pass_dim(now.fold) } else { ly_a };
     quads.set_fx(left_a, left_dy);
 
     // 進度條
@@ -1075,6 +1099,41 @@ mod tests {
         let corner = art_seen(&l, fh, None, 0.0, 0.0, 1.0);
         assert!(corner.w < l.art.w); // 沒開放大：縮在左上角
         assert_eq!(art_seen(&l, fh, big, 1.0, 0.0, 1.0), corner); // PV 演出時也是
+    }
+
+    /// 從頭到尾只有一張唱片：左欄收起來、收著時開關 PV，都是連著飛到右邊，不跳
+    #[test]
+    fn 唱片連著飛到右邊() {
+        for vinyl in [true, false] {
+            let (fw, fh) = (1920.0, 1080.0);
+            let l = crate::ui::now(fw, fh);
+            let big = crate::ui::art_big(fw, fh, vinyl).unwrap();
+            let corner = art_seen(&l, fh, None, 0.0, 0.0, 1.0);
+            // (起點, 進度 → 開關 PV 的 mix、控制列的 chrome、左欄收起的 fold)
+            let pv = |e: f32| (1.0 - e, 0.0, 1.0);
+            let fold = |e: f32| (0.0, 1.0 - e, e);
+            // 開 PV 的途中動了滑鼠：控制列出來，唱片回左邊
+            let both = |e: f32| (0.5 + 0.5 * e, e, 1.0 - e);
+            let run = |f: &dyn Fn(f32) -> (f32, f32, f32)| -> Vec<crate::ui::Rect> {
+                (0..=200).map(|i| f(i as f32 / 200.0)).map(|(m, c, d)| art_seen(&l, fh, Some(big), m, c, d)).collect()
+            };
+            for (name, path) in [("PV", run(&pv)), ("左欄", run(&fold)), ("一起", run(&both))] {
+                for w in path.windows(2) {
+                    let d = (w[1].cx() - w[0].cx()).hypot(w[1].cy() - w[0].cy());
+                    assert!(d < 25.0 && (w[1].w - w[0].w).abs() < 25.0, "{name} 跳了 {d}");
+                }
+            }
+            assert_eq!((run(&pv)[0], run(&pv)[200]), (corner, big));
+            assert_eq!((run(&fold)[0], run(&fold)[200]), (l.art, big));
+        }
+    }
+
+    #[test]
+    fn 唱片經過時歌詞才淡_兩端照舊() {
+        use super::pass_dim;
+        assert_eq!((pass_dim(0.0), pass_dim(1.0)), (1.0, 1.0));
+        assert!((pass_dim(0.4) - 0.3).abs() < 1e-6);
+        assert!((0..100).all(|i| (pass_dim(i as f32 / 100.0) - pass_dim((i + 1) as f32 / 100.0)).abs() < 0.06));
     }
 
     fn w(t: i64, d: i64, s: &str) -> Word {

@@ -26,6 +26,7 @@ pub fn run(path: &Path, width: u32, height: u32, scene: &str) -> anyhow::Result<
     crate::text::set_font(
         &std::env::var("VITRO_FONT_LATIN").unwrap_or_default(),
         &std::env::var("VITRO_FONT").unwrap_or_default(),
+        &std::env::var("VITRO_FONT_PV").unwrap_or_default(),
         std::env::var("VITRO_FONT_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0),
     );
     let gpu = Gpu::headless()?;
@@ -96,7 +97,7 @@ pub fn run(path: &Path, width: u32, height: u32, scene: &str) -> anyhow::Result<
         }
 
         // `prefs[:頁]`：設定視窗（第 4 階段）。頁是 account／display／lyrics／pv／vinyl／mini／viz／about，
-        // 預設 display；`fonts`／`fonts-latin` 是顯示頁打開的中文／英文字型清單（捲到選中的字型，
+        // 預設 display；`fonts`／`fonts-latin`／`fonts-pv` 是顯示頁打開的中文／英文／文字 PV 字型清單（捲到選中的字型，
         // `VITRO_PREFS_HOVER=<第幾列>` 假裝滑鼠停在那個字型上，看預覽框）。圖的大小是視窗的預設大小，不是 `VITRO_SHOT_SIZE`；
         // `VITRO_PREFS_SIZE=寬x高`（邏輯像素）換大小、`VITRO_PREFS_SCROLL=<px>` 捲下去看
         if let Some(rest) = scene.strip_prefix("prefs") {
@@ -117,10 +118,14 @@ pub fn run(path: &Path, width: u32, height: u32, scene: &str) -> anyhow::Result<
                 .unwrap_or((theme::win::W, theme::win::H));
             let k = crate::gfx::scale();
             let target = Offscreen::new(&gpu.device, (pw * k).round() as u32, (ph * k).round() as u32);
-            let cfg = crate::scene_settings::demo_cfg();
+            let mut cfg = crate::scene_settings::demo_cfg();
+            // `VITRO_PREFS_PV=1`：文字 PV 開著（「文字 PV 字型」那列才出現），字型照 `VITRO_FONT_PV`
+            cfg.lyrics_pv = std::env::var_os("VITRO_PREFS_PV").is_some();
+            cfg.font_pv = std::env::var("VITRO_FONT_PV").unwrap_or_default();
             let fonts = match rest.trim_start_matches(':') {
                 "fonts" => Some(crate::prefs::FontSlot::Cjk),
                 "fonts-latin" => Some(crate::prefs::FontSlot::Latin),
+                "fonts-pv" => Some(crate::prefs::FontSlot::Pv),
                 _ => None,
             };
             let mut ui = crate::prefs::Ui {

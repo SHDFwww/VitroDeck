@@ -41,19 +41,19 @@ static BUNDLED_FONTS: [&[u8]; 3] = [
     include_bytes!("../android/fonts/LXGWWenKaiTC-Medium.ttf"),
 ];
 
-/// 使用者選的（英文字型, 中文字型, 字級倍率），`PREF_GEN` 每改一次加一
-static PREF: Mutex<(String, String, f32)> = Mutex::new((String::new(), String::new(), 1.0));
+/// 使用者選的（英文字型, 中文字型, 文字 PV 字型, 字級倍率），`PREF_GEN` 每改一次加一
+static PREF: Mutex<(String, String, String, f32)> = Mutex::new((String::new(), String::new(), String::new(), 1.0));
 static PREF_GEN: AtomicU32 = AtomicU32::new(1);
 
-/// 換字型與字級倍率。`cjk` 空字串＝預設字型（微軟正黑體），`latin` 空字串＝跟中文字型一樣。
-/// 所有 `Text` 下一次 `begin` 生效
-pub fn set_font(latin: &str, cjk: &str, scale: f32) {
+/// 換字型與字級倍率。`cjk` 空字串＝預設字型（微軟正黑體），`latin` 空字串＝跟中文字型一樣，
+/// `pv`（文字 PV 用，中英文都用它）空字串＝跟一般文字一樣。所有 `Text` 下一次 `begin` 生效
+pub fn set_font(latin: &str, cjk: &str, pv: &str, scale: f32) {
     let scale = if scale.is_finite() { scale.clamp(0.5, 2.0) } else { 1.0 };
     if let Ok(mut p) = PREF.lock() {
-        if p.0 == latin && p.1 == cjk && p.2 == scale {
+        if p.0 == latin && p.1 == cjk && p.2 == pv && p.3 == scale {
             return;
         }
-        *p = (latin.to_string(), cjk.to_string(), scale);
+        *p = (latin.to_string(), cjk.to_string(), pv.to_string(), scale);
     }
     PREF_GEN.fetch_add(1, Ordering::Relaxed);
 }
@@ -65,7 +65,7 @@ pub fn refresh() {
 
 /// 使用者設的字級倍率。版面要在 `Text::begin` 之前先算的（迷你視窗、快捷鍵面板）用這個
 pub fn pref_scale() -> f32 {
-    PREF.lock().map_or(1.0, |p| p.2)
+    PREF.lock().map_or(1.0, |p| p.3)
 }
 
 /// 用中文字型畫的字：漢字、注音、假名、諺文、中日韓標點與全形字。其他都是英文字型
@@ -237,6 +237,9 @@ pub struct Text {
     /// 兩個字型各有哪些字重（`None` 是可變字型或沒有字型），見 [`snap_weight`]
     w_cjk: Option<Vec<u16>>,
     w_latin: Option<Vec<u16>>,
+    /// 文字 PV 另外指定的字型與它的字重。`None` 是沒指定（或這台電腦沒有）：跟一般文字一樣
+    pv: Option<String>,
+    w_pv: Option<Vec<u16>>,
     /// 字級倍率。字級與行高都乘它，見 [`Text::shape`]。`pref_k` 是使用者設的，
     /// `k` 是這一幀實際用的（面板放不下時 [`Text::cap_scale`] 會壓低，`begin` 換回 `pref_k`）
     k: f32,
@@ -300,6 +303,8 @@ impl Text {
             latin: None,
             w_cjk: None,
             w_latin: None,
+            pv: None,
+            w_pv: None,
             k: 1.0,
             pref_k: 1.0,
             seen_gen: 0,
@@ -333,13 +338,15 @@ impl Text {
         self.families = None;
         // 換語言時簡繁的方向會變，轉過的字不能再用
         self.zh.clear();
-        let (latin, cjk, k) = PREF.lock().map(|p| p.clone()).unwrap_or_else(|_| (String::new(), String::new(), 1.0));
+        let (latin, cjk, pv, k) = PREF.lock().map(|p| p.clone()).unwrap_or_else(|_| (String::new(), String::new(), String::new(), 1.0));
         self.pref_k = k;
         self.k = k;
         self.cjk = [cjk.as_str(), default_font()].into_iter().find(|n| self.has(n)).map(str::to_string);
         // 英文字型沒指定或這台電腦沒有：跟中文字型一樣
         self.latin = if self.has(&latin) { Some(latin) } else { self.cjk.clone() };
+        self.pv = self.has(&pv).then_some(pv);
         let db = self.font_system.db();
+        self.w_pv = self.pv.as_deref().and_then(|n| family_weights(db, n, true));
         self.w_cjk = self.cjk.as_deref().and_then(|n| family_weights(db, n, true));
         self.w_latin = self.latin.as_deref().and_then(|n| family_weights(db, n, true));
     }
@@ -567,12 +574,32 @@ impl Text {
         out
     }
 
+    /// 文字 PV 實際用的（英文字型, 中文字型）。PV 把排好的句子留著用，這個變了就要重排
+    pub fn pv_fonts(&self) -> (Option<&str>, Option<&str>) {
+        match self.pv.as_deref() {
+            Some(f) => (Some(f), Some(f)),
+            None => (self.latin.as_deref(), self.cjk.as_deref()),
+        }
+    }
+
     /// 文字 PV 用：一行字（不斷行）照 `size` 排版，回傳畫出來的那串字（簡轉繁過）與每個字形的
     /// (在那串字裡的位元組起點, 寬, 字形鍵)。不乘字級倍率，大小由 PV 自己決定。
     /// 字形鍵用原點算，同一個字不管排在哪個次像素位置都是同一把鍵（SDF 圖集只存一份）
     pub fn glyph_run(&mut self, s: &str, size: f32, weight: u16) -> (String, Vec<(usize, f32, cosmic_text::CacheKey)>) {
         let k = std::mem::replace(&mut self.k, 1.0);
+        // PV 另外指定了字型：排這一行的時候先換上，中英文都用它
+        let saved = self.pv.clone().map(|f| {
+            (
+                self.latin.replace(f.clone()),
+                self.cjk.replace(f),
+                std::mem::replace(&mut self.w_latin, self.w_pv.clone()),
+                std::mem::replace(&mut self.w_cjk, self.w_pv.clone()),
+            )
+        });
         let buffer = self.shape(s, size, size * 1.2, None, weight, None);
+        if let Some(old) = saved {
+            (self.latin, self.cjk, self.w_latin, self.w_cjk) = old;
+        }
         self.k = k;
         let shown = self.converted(s).unwrap_or_else(|| s.to_string());
         let mut out = Vec::new();
