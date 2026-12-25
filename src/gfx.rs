@@ -23,8 +23,14 @@ pub struct Gpu {
 /// 配置模式用 `MemoryUsage`：預設的 `Performance` 每次跟驅動要 64 MB 的主記憶體區塊
 /// （上傳、讀回各一塊，整塊常駐），這個程式實際只用到幾 MB，私有記憶體白白多 70～80 MB。
 pub fn open_device(adapter: &wgpu::Adapter) -> anyhow::Result<(wgpu::Device, wgpu::Queue)> {
+    // GL（只有舊手機會走到）給不出 WebGPU 的基本上限，照它的等級要
+    let base = if adapter.get_info().backend == wgpu::Backend::Gl {
+        wgpu::Limits::downlevel_webgl2_defaults()
+    } else {
+        wgpu::Limits::default()
+    };
     let desc = wgpu::DeviceDescriptor {
-        required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+        required_limits: base.using_resolution(adapter.limits()),
         memory_hints: wgpu::MemoryHints::MemoryUsage,
         ..Default::default()
     };
@@ -44,6 +50,8 @@ pub fn open_device(adapter: &wgpu::Adapter) -> anyhow::Result<(wgpu::Device, wgp
 fn backend_order() -> Vec<wgpu::Backends> {
     match wgpu::Backends::from_env() {
         Some(b) => vec![b],
+        // Android：Vulkan 為主，太舊的手機退回 OpenGL ES
+        None if cfg!(target_os = "android") => vec![wgpu::Backends::VULKAN, wgpu::Backends::GL],
         None => vec![wgpu::Backends::VULKAN, wgpu::Backends::DX12],
     }
 }
@@ -424,7 +432,7 @@ pub fn pass<'a>(
     })
 }
 
-/// 上傳一張 RGBA8 圖到 GPU。專輯封面、SMTC 縮圖都走這裡。
+/// 上傳一張 RGBA8 圖到 GPU。專輯封面、SMTC 縮圖、雜訊貼圖都走這裡。
 pub fn upload_rgba(
     gpu: &Gpu,
     width: u32,
@@ -440,43 +448,7 @@ pub fn upload_rgba(
         dimension: wgpu::TextureDimension::D2,
         // 封面是 sRGB 的圖檔，而整條管線就在 sRGB 數值上合成（見
         // OFFSCREEN_FORMAT），所以直接當 UNORM 上傳，不要讓取樣器解回線性。
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    gpu.queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        rgba,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(width * 4),
-            rows_per_image: Some(height),
-        },
-        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-    );
-    Arc::new(texture.create_view(&Default::default()))
-}
-
-/// 線性空間的版本。雜訊貼圖是資料不是圖片，**不能**當 sRGB 解 ——
-/// 那會讓 preset 拿到的數值整個偏掉。
-pub fn upload_rgba_linear(
-    gpu: &Gpu,
-    width: u32,
-    height: u32,
-    rgba: &[u8],
-    label: &str,
-) -> Arc<wgpu::TextureView> {
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        // 雜訊貼圖是資料不是圖片，更不能解，不然 preset 拿到的數值整個偏掉。
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],

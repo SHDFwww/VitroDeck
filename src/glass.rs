@@ -368,6 +368,8 @@ pub struct Glass {
     blur_scale: u32,
     /// 封面流、歌詞頁各一張：背景封面先鋪在上面再拿去模糊（見 `Glass::backdrop_src`）
     backdrop: [Option<Offscreen>; 2],
+    /// 背景模糊的結果，封面流、歌詞頁各一組，輸入沒變就沿用（見 [`Glass::backdrop_cached`]）
+    bd: [Option<Backdrop>; 2],
     /// 折射用的半解析度清晰圖
     sharp: Option<Offscreen>,
     /// 清晰圖與毛玻璃之間的那層（`theme::SIGMA_GLASS_MID`），跟 `sharp` 一起更新
@@ -399,6 +401,14 @@ pub struct Glass {
 const INITIAL_CAPACITY: u64 = 64;
 /// 環形緩衝的格數。一幀最多用掉「模糊次數 x 3」格，留寬一點。
 const PARAM_SLOTS: usize = 32;
+
+/// 沿用中的背景模糊圖與算它的輸入（[`Glass::backdrop_cached`]）
+struct Backdrop {
+    key: u64,
+    scale: u32,
+    refs: Vec<std::sync::Arc<wgpu::TextureView>>,
+    pair: (Offscreen, Offscreen),
+}
 
 /// 依 σ 挑降取樣倍率：小圖上的 σ 要落在 5 個 texel 以內。
 ///
@@ -671,6 +681,7 @@ impl Glass {
             blurs: std::collections::HashMap::new(),
             blur_scale: 1.0f32.to_bits(),
             backdrop: [None, None],
+            bd: [None, None],
             sharp: None,
             mid: None,
             wide: None,
@@ -1028,6 +1039,48 @@ impl Glass {
         Offscreen::reuse(&mut self.backdrop[slot], &gpu.device, width, height)
     }
 
+    /// 背景模糊圖（`slot` 0 封面流、1 歌詞頁）上次算的還能不能用：`key` 是鋪上去的那些數字
+    /// （大小、交叉淡化進度、空白底色），`refs` 是鋪上去的封面。都一樣就不用再鋪、再模糊。
+    /// 每幀重算在手機上兩頁各要 2 ms（12-07 實測），封面多半整首歌都不換。
+    /// 留著 `refs` 的 Arc：材質放掉之後位址可能被新材質用到，比指標就會認錯
+    pub fn backdrop_cached(&self, slot: usize, key: u64, refs: &[&std::sync::Arc<wgpu::TextureView>]) -> Option<wgpu::TextureView> {
+        let b = self.bd[slot].as_ref()?;
+        let same = b.key == key
+            && b.scale == crate::gfx::scale().to_bits()
+            && b.refs.len() == refs.len()
+            && b.refs.iter().zip(refs).all(|(a, r)| std::sync::Arc::ptr_eq(a, r));
+        same.then(|| b.pair.0.texture.create_view(&Default::default()))
+    }
+
+    /// 算背景模糊圖並記下輸入，下次 [`Glass::backdrop_cached`] 對得上就沿用
+    pub fn backdrop_blur(
+        &mut self,
+        gpu: &Gpu,
+        enc: &mut wgpu::CommandEncoder,
+        slot: usize,
+        key: u64,
+        refs: &[&std::sync::Arc<wgpu::TextureView>],
+        scene: &Offscreen,
+    ) -> wgpu::TextureView {
+        let old = self.bd[slot].take().map(|b| b.pair);
+        let (pair, out) = self.blur_into(gpu, enc, scene, crate::theme::SIGMA_BACKDROP, old);
+        self.bd[slot] = Some(Backdrop {
+            key,
+            scale: crate::gfx::scale().to_bits(),
+            refs: refs.iter().map(|r| std::sync::Arc::clone(r)).collect(),
+            pair,
+        });
+        out
+    }
+
+    /// 封面流、歌詞頁換了別的東西要畫，背景模糊圖下次一定重算
+    pub fn backdrop_forget(&mut self, slot: usize) {
+        if let Some(b) = self.bd[slot].as_mut() {
+            b.refs.clear();
+            b.key = u64::MAX;
+        }
+    }
+
     pub fn blur_scene(
         &mut self,
         gpu: &Gpu,
@@ -1035,20 +1088,35 @@ impl Glass {
         scene: &Offscreen,
         sigma: f32,
     ) -> wgpu::TextureView {
-        // σ 是邏輯像素，模糊是在實體解析度的材質上做的
         let scale = crate::gfx::scale();
         if scale.to_bits() != self.blur_scale {
             self.blurs.clear();
             self.blur_scale = scale.to_bits();
         }
-        let sigma = sigma * scale;
-        let div = blur_div(sigma);
-        let (bw, bh) = ((scene.width / div).max(1), (scene.height / div).max(1));
+        let s = sigma * scale;
+        let key = (blur_div(s), s.to_bits());
         // 先整組搬出來再用。留在 map 裡的話 `self.blurs` 的可變借用會擋住
         // 後面的 `self.bind_tex`／`self.blur_pass`。
-        let key = (div, sigma.to_bits());
-        let mut pair = self.blurs.remove(&key).filter(|p| p.0.width == bw && p.0.height == bh);
-        let (ping, pong) = pair.take().unwrap_or_else(|| {
+        let old = self.blurs.remove(&key);
+        let (pair, out) = self.blur_into(gpu, enc, scene, sigma, old);
+        self.blurs.insert(key, pair);
+        out
+    }
+
+    /// 模糊到 `pair` 這組暫存（大小不對就重建），回傳暫存與結果
+    fn blur_into(
+        &mut self,
+        gpu: &Gpu,
+        enc: &mut wgpu::CommandEncoder,
+        scene: &Offscreen,
+        sigma: f32,
+        pair: Option<(Offscreen, Offscreen)>,
+    ) -> ((Offscreen, Offscreen), wgpu::TextureView) {
+        // σ 是邏輯像素，模糊是在實體解析度的材質上做的
+        let sigma = sigma * crate::gfx::scale();
+        let div = blur_div(sigma);
+        let (bw, bh) = ((scene.width / div).max(1), (scene.height / div).max(1));
+        let (ping, pong) = pair.filter(|p| p.0.width == bw && p.0.height == bh).unwrap_or_else(|| {
             (Offscreen::new(&gpu.device, bw, bh), Offscreen::new(&gpu.device, bw, bh))
         });
 
@@ -1075,8 +1143,7 @@ impl Glass {
         // 回傳新建的 view 而不是借出 self 裡那個 —— 借出去的話呼叫端就沒辦法
         // 再拿 &mut self 去畫玻璃了。建 view 很便宜。
         let out = ping.texture.create_view(&Default::default());
-        self.blurs.insert(key, (ping, pong));
-        out
+        ((ping, pong), out)
     }
 
     fn pass(

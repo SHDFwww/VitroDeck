@@ -1,20 +1,21 @@
 [package]
 name = "vitro"
-version = "2.0.6"
+version = "2.1.0"
 edition = "2024"
 
-[dependencies]
+[workspace]
+
+# 兩邊共用的相依都寫在這裡，版本只改這一處
+[workspace.dependencies]
 anyhow = "1.0.104"
 base64 = "0.23.1"
 bytemuck = "1.25.2"
 ferrous-opencc = "0.4.0"
 flate2 = "1.1.10"
 glyphon = "0.12.0"
-# glyphon 底下那份。只為了開排版快取：韓文、日文每次排版都要重找 fallback 字型，沒快取時一句比中文慢十倍
 cosmic-text = { version = "0.19", features = ["shape-run-cache"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 md-5 = "0.11.0"
-# 歌詞對齊的人聲模型（align/umx.rs）：純 Rust 的 sgemm，執行時挑 AVX／FMA
 matrixmultiply = "0.3"
 naga = "30.0.1"
 pollster = "1.0.1"
@@ -30,12 +31,44 @@ tiny_http = "0.12.0"
 unicode-normalization = "0.1.25"
 url = "2.5.8"
 urlencoding = "2.1.3"
-wasapi = "0.24.0"
-wgpu = { version = "30.0.1", features = ["glsl"] }
-windows = { version = "0.62.2", features = ["Media_Control", "Media", "Foundation", "Storage_Streams", "Win32_System_Com", "Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Console", "Win32_Storage_FileSystem", "Win32_Security", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Performance", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_Pipes"] }
+wgpu = "30.0.1"
 winit = "0.30.13"
 jieba-rs = "0.11"
 tinysegmenter = "0.1"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+bytemuck.workspace = true
+ferrous-opencc.workspace = true
+flate2.workspace = true
+glyphon.workspace = true
+# glyphon 底下那份。只為了開排版快取：韓文、日文每次排版都要重找 fallback 字型，沒快取時一句比中文慢十倍
+cosmic-text.workspace = true
+image.workspace = true
+md-5.workspace = true
+# 歌詞對齊的人聲模型（align/umx.rs）：純 Rust 的 sgemm，執行時挑 AVX／FMA
+matrixmultiply.workspace = true
+naga.workspace = true
+pollster.workspace = true
+rand.workspace = true
+realfft.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+resvg.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tiny_http.workspace = true
+unicode-normalization.workspace = true
+url.workspace = true
+urlencoding.workspace = true
+wasapi = "0.24.0"
+wgpu = { workspace = true, features = ["glsl"] }
+windows = { version = "0.62.2", features = ["Media_Control", "Media", "Foundation", "Storage_Streams", "Win32_System_Com", "Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Console", "Win32_Storage_FileSystem", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Security_WinTrust", "Win32_Graphics_Gdi", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Performance", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_Pipes", "Win32_System_WinRT", "Win32_Globalization"] }
+winit.workspace = true
+jieba-rs.workspace = true
+tinysegmenter.workspace = true
 
 [build-dependencies]
 winresource = "0.1.31"

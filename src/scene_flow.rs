@@ -11,6 +11,7 @@
 //!   5. glass    控制列，最後蓋文字
 //! ```
 
+use crate::i18n::{tk, tr};
 use std::sync::Arc;
 
 use crate::cover::{self, CoverQuad, CoverRenderer};
@@ -78,6 +79,16 @@ impl Default for FlowFx<'_> {
 }
 
 /// 背景圖的底色：沒有封面（搜尋篩不到東西）時看到的就是它。深色是黑，淺色是淺灰
+/// 背景模糊圖除了封面以外的輸入（[`Glass::backdrop_cached`] 的 key）：
+/// 大小、新那張的不透明度、空白時的底色
+pub fn backdrop_key(w: u32, h: u32, k: f32, has_art: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut s = std::collections::hash_map::DefaultHasher::new();
+    let c = empty_bg();
+    (w, h, k.to_bits(), has_art, c.r.to_bits(), c.g.to_bits(), c.b.to_bits()).hash(&mut s);
+    s.finish()
+}
+
 pub fn empty_bg() -> wgpu::Color {
     let [r, g, b] = theme::backdrop().empty;
     wgpu::Color { r: r as f64, g: g as f64, b: b as f64, a: 1.0 }
@@ -138,8 +149,8 @@ impl Veil {
             }
         }
         [
-            crate::gfx::upload_rgba_linear(gpu, N, N, &rad, "veil-radial"),
-            crate::gfx::upload_rgba_linear(gpu, 2, 256, &col, "veil-vert"),
+            crate::gfx::upload_rgba(gpu, N, N, &rad, "veil-radial"),
+            crate::gfx::upload_rgba(gpu, 2, 256, &col, "veil-vert"),
         ]
     }
 
@@ -162,6 +173,10 @@ const SPAN: i32 = 7;
 pub struct NowBar<'a> {
     pub title: &'a str,
     pub artist: &'a str,
+    /// 這首的專輯（封面底下放不下專輯名、收進左段時用）
+    pub album: &'a str,
+    /// 剛滑過封面流：左段收合時改顯示中間那張（停一下再換回正在播的）
+    pub browsing: bool,
     pub art: Option<Arc<wgpu::TextureView>>,
     pub pos_ms: i64,
     pub dur_ms: i64,
@@ -173,6 +188,8 @@ pub struct NowBar<'a> {
     pub tools: ui::Tools,
     /// 正在拖音量滑桿（把手要一直亮著，游標跑出滑桿也一樣）
     pub vol_drag: bool,
+    /// 正在拖進度條（手機上把手放大，不然整顆被手指蓋住）
+    pub seek_drag: bool,
     /// 展開中：左上角返回鍵的名字（已經截好）與它量出來的寬度。
     /// 寬度由呼叫端量，命中測試才拿得到同一個數字
     pub back: Option<(&'a str, f32)>,
@@ -186,10 +203,13 @@ pub struct NowBar<'a> {
 
 impl<'a> NowBar<'a> {
     /// `--shot` 用：假裝正在播第一張的某一首，播到一小段。
+    #[cfg(not(target_os = "android"))]
     pub fn demo(albums: &'a [Album], playing: bool) -> Self {
         NowBar {
             title: crate::shot::demo_title(),
             artist: crate::shot::demo_artist(),
+            album: albums.first().map_or("", |a| a.name.as_str()),
+            browsing: false,
             art: albums.first().map(|a| a.art.clone()),
             pos_ms: crate::shot::demo_pos_ms(),
             dur_ms: crate::shot::demo_dur_ms(),
@@ -198,6 +218,7 @@ impl<'a> NowBar<'a> {
             repeat: crate::smtc::Repeat::Track,
             tools: ui::Tools { liked: Some(true), volume: Some(62), vol_locked: false },
             vol_drag: false,
+            seek_drag: false,
             back: None,
             roll: std::env::var("VITRO_MARQUEE_T").ok().and_then(|v| v.parse().ok()),
             fx: FlowFx::default(),
@@ -254,27 +275,31 @@ pub fn render(
     // ---- 1+2：中央封面鋪滿 → 模糊，當背景 ----
     // quads 一幀只 begin 一次，中間各趟只 flush。資料統一在最後 upload。
     quads.begin(gpu);
-    let bg_src = glass.backdrop_src(gpu, 0, w, h);
-    {
-        // 換圖時上一張墊底，新的那張淡進來（CSS `background-image .7s`）
-        let k = match fx.bg_prev {
-            Some((prev, w)) => {
-                quads.push_tex(Quad::new(0.0, 0.0, fw, fh).cover(1.0, 1.0), prev);
-                1.0 - w
-            }
-            None => 1.0,
-        };
-        if let Some(a) = cur {
-            quads.push_tex(Quad::new(0.0, 0.0, fw, fh).cover(1.0, 1.0).color(theme::tex(k)), &a.art);
-        }
-        let mut pass = clear_pass(&mut enc, &bg_src.view, empty_bg(), "bg");
-        quads.flush(gpu, &mut pass, w, h);
-    }
-    let bg = if std::env::var_os("VITRO_NO_BG_BLUR").is_some() {
-        // 診斷用：跳過模糊，直接拿未模糊的當背景，好分辨是哪一段壞掉。
-        Arc::new(bg_src.texture.create_view(&Default::default()))
+    // 換圖時上一張墊底，新的那張淡進來（CSS `background-image .7s`）
+    let k = fx.bg_prev.map_or(1.0, |(_, w)| 1.0 - w);
+    let refs: Vec<&Arc<wgpu::TextureView>> = fx.bg_prev.map(|(p, _)| p).into_iter().chain(cur.map(|a| &a.art)).collect();
+    let key = backdrop_key(w, h, k, cur.is_some());
+    let bg = if let Some(v) = glass.backdrop_cached(0, key, &refs) {
+        Arc::new(v)
     } else {
-        Arc::new(glass.blur_scene(gpu, &mut enc, &bg_src, theme::SIGMA_BACKDROP))
+        let bg_src = glass.backdrop_src(gpu, 0, w, h);
+        {
+            if let Some((prev, _)) = fx.bg_prev {
+                quads.push_tex(Quad::new(0.0, 0.0, fw, fh).cover(1.0, 1.0), prev);
+            }
+            if let Some(a) = cur {
+                quads.push_tex(Quad::new(0.0, 0.0, fw, fh).cover(1.0, 1.0).color(theme::tex(k)), &a.art);
+            }
+            let mut pass = clear_pass(&mut enc, &bg_src.view, empty_bg(), "bg");
+            quads.flush(gpu, &mut pass, w, h);
+        }
+        if std::env::var_os("VITRO_NO_BG_BLUR").is_some() {
+            // 診斷用：跳過模糊，直接拿未模糊的當背景，好分辨是哪一段壞掉。
+            glass.backdrop_forget(0);
+            Arc::new(bg_src.texture.create_view(&Default::default()))
+        } else {
+            Arc::new(glass.backdrop_blur(gpu, &mut enc, 0, key, &refs, &bg_src))
+        }
     };
 
     // ---- 3：背景 + 兩層紗 + 封面流 ----
@@ -391,14 +416,25 @@ pub fn render(
 
     // ---- 文字 ----
     text.begin();
-    if let Some(a) = cur {
+    // 封面底下放不下專輯名與歌手（視窗矮、介面放大、封面放大）：不擠在封面上，收進左段
+    let ty = cy + cover_px * 0.72;
+    let fold = ty + 42.0 + 26.0 > l.bar.y - 10.0;
+    if let Some(a) = cur.filter(|_| !fold) {
         let (tw, _) = text.measure(&a.name, 30.0, 40.0, None);
-        text.push(&a.name, cx - tw * 0.5, cy + cover_px * 0.72, 30.0, 40.0,
-                  theme::ink(0.97), 600, None, None);
         let (aw, _) = text.measure(&a.artist, 18.0, 26.0, None);
-        text.push(&a.artist, cx - aw * 0.5, cy + cover_px * 0.72 + 42.0, 18.0, 26.0,
+        text.push(&a.name, cx - tw * 0.5, ty, 30.0, 40.0,
+                  theme::ink(0.97), 600, None, None);
+        text.push(&a.artist, cx - aw * 0.5, ty + 42.0, 18.0, 26.0,
                   theme::ink(0.55), 400, None, None);
     }
+    // 收合時左段要講的：剛滑過、中間那張不是正在播的 → 中間那張；否則「專輯 · 歌名」＋歌手
+    let mid = cur.filter(|a| fold && (now.title.is_empty() || (now.browsing && a.name != now.album)));
+    let line1 = match mid {
+        Some(a) => a.name.clone(),
+        None if fold && !now.album.is_empty() && !now.title.is_empty() => format!("{} · {}", now.album, now.title),
+        None => now.title.to_string(),
+    };
+    let line2 = mid.map_or(now.artist, |a| a.artist.as_str());
     // KTV 提詞：頂端置中兩行。字型大小照 CSS 的 clamp（跟著視窗寬度）
     if let Some(k) = &now.ktv {
         use crate::anim::{phase, SOFT};
@@ -458,15 +494,15 @@ pub fn render(
         let tx = l.bar_art.x + l.bar_art.w + 12.0;
         // 右邊讓給愛心
         let tw = l.like.x - 4.0 - tx;
-        if now.title.is_empty() {
-            text.push("沒有播放中", tx, l.bar_now.cy() - 9.0, 13.5, 17.0,
+        if line1.is_empty() {
+            text.push(tr("沒有播放中"), tx, l.bar_now.cy() - 9.0, 13.5, 17.0,
                       theme::ink(0.45), 500, None, None);
         } else {
             // 放不下的在框裡來回捲動
             let y = l.bar_now.cy();
-            crate::widgets::roll_line(text, now.roll, 1.0, now.title, (tx, y - 17.0, tw), (13.5, 17.0, 650),
+            crate::widgets::roll_line(text, now.roll, 1.0, &line1, (tx, y - 17.0, tw), (13.5, 17.0, 650),
                                       theme::ink(0.95), None, None);
-            crate::widgets::roll_line(text, now.roll, 1.0, now.artist, (tx, y + 2.0, tw), (11.5, 15.0, 400),
+            crate::widgets::roll_line(text, now.roll, 1.0, line2, (tx, y + 2.0, tw), (11.5, 15.0, 400),
                                       theme::ink(0.55), None, None);
         }
     }
@@ -486,17 +522,25 @@ pub fn render(
     ui::svg_button(gpu, quads, text, &l.next, D, Svg::Next, false, false, true, hover == Some(Hit::Next), false);
     // 中段右半：播放時間與進度條（web 版的 `#bar-pos` / `#bar-dur`）
     let pos = now.pos_ms.clamp(0, now.dur_ms.max(0));
-    text.push(&fmt_ms(pos), l.pos_x, l.bar_main.cy() - 8.0,
-              11.5, 15.0, theme::ink(0.55), 400, None, None);
-    let dur = fmt_ms(now.dur_ms);
-    let (dw, _) = text.measure(&dur, 11.5, 15.0, None);
-    text.push(&dur, l.dur_x - dw, l.bar_main.cy() - 8.0, 11.5, 15.0,
-              theme::ink(0.55), 400, None, None);
+    if l.times {
+        text.push(&fmt_ms(pos), l.pos_x, l.bar_main.cy() - 8.0,
+                  11.5, 15.0, theme::ink(0.55), 400, None, None);
+        let dur = fmt_ms(now.dur_ms);
+        let (dw, _) = text.measure(&dur, 11.5, 15.0, None);
+        text.push(&dur, l.dur_x - dw, l.bar_main.cy() - 8.0, 11.5, 15.0,
+                  theme::ink(0.55), 400, None, None);
+    }
     ui::svg_button(gpu, quads, text, &l.repeat, D, Svg::Repeat, now.repeat != Repeat::Off, true, true,
                    hover == Some(Hit::Repeat), now.repeat == Repeat::Track);
     ui::svg_button(gpu, quads, text, &l.shuffle, D, Svg::Shuffle, now.shuffle, true, true,
                    hover == Some(Hit::Shuffle), false);
     ui::svg_button(gpu, quads, text, &l.settings, D, Svg::Gear, false, false, true, hover == Some(Hit::Settings), false);
+    if l.search.w > 0.0 {
+        ui::svg_button(gpu, quads, text, &l.search, D, Svg::Search, false, false, true, hover == Some(Hit::Search), false);
+    }
+    if l.queue.w > 0.0 {
+        ui::svg_button(gpu, quads, text, &l.queue, D, Svg::Queue, false, false, true, hover == Some(Hit::Queue), false);
+    }
     // 返回鍵不在控制列上，不跟著消散
     text.set_fx(1.0, 0.0);
     if let Some((name, r)) = back {
@@ -513,7 +557,7 @@ pub fn render(
         let mut pass = load_pass(&mut enc, &target.view, "glass+text", false);
         // 左段那張小封面：正在播的那首的。圓角跟膠囊同心（膠囊圓角扣掉內縮）
         let art_r = theme::radius::concentric(theme::radius::BAR, l.bar_art.x - l.bar_now.x);
-        if let Some(art) = &now.art {
+        if let Some(art) = mid.map(|a| &a.art).or(now.art.as_ref()) {
             quads.push_tex(
                 Quad::new(l.bar_art.x, l.bar_art.y, l.bar_art.w, l.bar_art.h)
                     .radius(art_r)
@@ -544,9 +588,10 @@ pub fn render(
         }
         if matches!(hover, Some(Hit::Seek(_))) {
             let kx = p.x + p.w * frac;
+            let d = crate::ui::seek_knob(12.0, now.seek_drag);
             quads.push(
-                Quad::new(kx - 6.0, p.cy() - 6.0, 12.0, 12.0)
-                    .radius(theme::radius::SM)
+                Quad::new(kx - d * 0.5, p.cy() - d * 0.5, d, d)
+                    .radius(if d > 12.0 { d * 0.5 } else { theme::radius::SM })
                     .color(theme::ink(1.0))
                     .shadow_of(&theme::SHADOW_KNOB, 1.0),
             );
@@ -574,6 +619,8 @@ pub fn hot_rect(l: &ui::Flow, hover: Option<Hit>) -> Option<ui::Rect> {
         Hit::Like => l.like,
         Hit::Devices => l.devices,
         Hit::Mute => l.mute,
+        Hit::Search => l.search,
+        Hit::Queue => l.queue,
         Hit::Volume(_) => l.volume,
         Hit::Seek(_) => l.progress,
         // 左段整塊都能點，光從那張小封面擴散
@@ -642,18 +689,18 @@ pub fn fake_albums(gpu: &Gpu, n: usize) -> Vec<Album> {
         .and_then(|b| crate::gfx::upload_encoded(gpu, &b, "real-art").ok());
     // 名字都是編的（不用真的專輯），中英、長短混著，最後一個的歌手名刻意很長
     const NAMES: &[(&str, &str)] = &[
-        ("一整面封面牆", "VitroDeck"),
-        ("傳承", "示範樂團"),
+        (tk("一整面封面牆"), "VitroDeck"),
+        (tk("傳承"), tk("示範樂團")),
         ("Carry On My Legacy", "The Placeholders"),
-        ("夜行列車", "無名氏"),
+        (tk("夜行列車"), tk("無名氏")),
         ("Blue Hour Sketches", "Demo Quartet"),
-        ("午後的雨", "測試合唱團"),
+        (tk("午後的雨"), tk("測試合唱團")),
         ("Signal Test", "Null Pointer"),
-        ("城市的另一邊", "示範樂團"),
+        (tk("城市的另一邊"), tk("示範樂團")),
         ("Second Light", "The Placeholders"),
-        ("一整片星空", "無名氏"),
+        (tk("一整片星空"), tk("無名氏")),
         ("Rainbow Test Pattern", "Null Pointer"),
-        ("走到河邊的那條路", "某甲與某乙二重唱"),
+        (tk("走到河邊的那條路"), tk("某甲與某乙二重唱")),
     ];
     let size = 320u32;
     (0..n)

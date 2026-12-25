@@ -22,6 +22,29 @@ pub const SCOPES: &str = "user-library-read user-library-modify user-read-playba
                           user-modify-playback-state user-read-currently-playing \
                           playlist-read-private playlist-read-collaborative";
 
+/// 瀏覽面板（`hub.rs`）多要的：改清單、最近播放、最常聽、追蹤歌手。登入時一起要，
+/// 但少了它們不算「要重新授權」，只有面板裡用得到的那幾頁會說
+pub const SCOPES_HUB: &str = "playlist-modify-private playlist-modify-public user-read-recently-played \
+                              user-top-read user-follow-read user-follow-modify";
+
+/// 所有連線都從這裡開。電腦版跟原本一樣（用系統的憑證驗證）；Android 的系統驗證要 Java 端先初始化，
+/// 改用內建的 Mozilla 根憑證清單
+pub fn http() -> reqwest::blocking::ClientBuilder {
+    let b = reqwest::blocking::Client::builder();
+    #[cfg(target_os = "android")]
+    let b = {
+        static ROOTS: std::sync::OnceLock<Vec<reqwest::Certificate>> = std::sync::OnceLock::new();
+        let roots = ROOTS.get_or_init(|| {
+            webpki_root_certs::TLS_SERVER_ROOT_CERTS
+                .iter()
+                .filter_map(|c| reqwest::Certificate::from_der(c.as_ref()).ok())
+                .collect()
+        });
+        b.tls_certs_only(roots.iter().cloned())
+    };
+    b
+}
+
 pub fn user_agent() -> String {
     format!("VitroDeck-rs/{VERSION} (local desktop app)")
 }
@@ -37,6 +60,12 @@ pub fn data_dir() -> PathBuf {
 }
 
 fn probe_data_dir() -> PathBuf {
+    // Android：App 自己的資料夾，`android_main` 一開始就填好了
+    #[cfg(target_os = "android")]
+    if let Some(d) = crate::droid::data_dir() {
+        let _ = std::fs::create_dir_all(&d);
+        return d;
+    }
     if let Ok(exe) = std::env::current_exe()
         && let Some(beside) = exe.parent() {
             let probe = beside.join(".write_test");
@@ -53,6 +82,7 @@ fn probe_data_dir() -> PathBuf {
     dir
 }
 
+#[derive(Clone)]
 pub struct Paths {
     pub data: PathBuf,
     pub cache: PathBuf,
@@ -103,6 +133,13 @@ pub struct Config {
     pub lyrics_traditional: bool,
     /// 歌詞頁在每句下面顯示翻譯（來源有給才有）。Rust 版才有
     pub lyrics_trans: bool,
+    /// 沒在演文字 PV 的歌詞頁，滑鼠停一陣子也把左側面板收起來（唱片縮到左上角、歌詞移過去）。
+    /// 文字 PV 演出時本來就會收，不看這個。預設關。Rust 版才有
+    pub lyrics_fold: bool,
+    /// 上面那個收起來之後，唱片（或方形封面）放大擺在右邊，不是縮在左上角。預設關。Rust 版才有
+    pub lyrics_disc: bool,
+    /// 沒在演文字 PV 的歌詞頁，背景的封面顏色亮一點、慢慢流動，正在唱的那句放大多一點。預設關。Rust 版才有
+    pub lyrics_flow: bool,
     /// 問酷狗音樂要逐字歌詞（KRC），在網易雲之前。Rust 版才有
     pub lyrics_kugou: bool,
     /// 沒有逐字歌詞時問網易雲音樂（行級歌詞與翻譯）。Rust 版才有
@@ -217,6 +254,14 @@ pub struct Config {
     pub taskbar_title: bool,
     /// Discord 個人狀態顯示「正在聽」（歌名、歌手、封面、進度）。Rust 版才有
     pub discord_presence: bool,
+    /// 內建播放：在背景開官方的 Soloist，不必開 Spotify（見 soloist.rs）。預設關。Rust 版才有
+    pub builtin_player: bool,
+    /// Soloist 放在哪個資料夾，空字串＝這個資料夾裡的 `soloist`。Rust 版才有
+    pub soloist_dir: String,
+    /// 線上瀏覽（hub.rs）：在封面流上找整個 Spotify、看待播、整理清單。預設關。Rust 版才有
+    pub browse: bool,
+    /// 介面語言：auto（跟系統顯示語言）／zh-TW／zh-CN／en。Rust 版才有
+    pub language: String,
 
     /// 不認得的欄位原樣留著寫回去。少了這個，存一次設定就會把
     /// Python 版（或之後的版本）的欄位全部刪掉。
@@ -238,6 +283,9 @@ impl Default for Config {
             lyricsplus_url: String::new(),
             lyrics_traditional: true,
             lyrics_trans: true,
+            lyrics_fold: false,
+            lyrics_disc: false,
+            lyrics_flow: false,
             lyrics_kugou: true,
             lyrics_netease: true,
             lyrics_autoalign: false,
@@ -286,6 +334,10 @@ impl Default for Config {
             taskbar_progress: false,
             taskbar_title: false,
             discord_presence: false,
+            builtin_player: false,
+            soloist_dir: String::new(),
+            browse: false,
+            language: "auto".into(),
             extra: Default::default(),
         }
     }
@@ -326,6 +378,11 @@ impl Tokens {
     /// 存下來，沒有 `scope` 欄位代表無從判斷；這邊 2026-10 以前**從來沒存過**
     /// scope，所以沒有欄位就是當時那 4 個權限。
     pub fn missing_scopes(&self) -> Vec<&'static str> {
+        self.missing(SCOPES)
+    }
+
+    /// `want` 裡還沒拿到的
+    pub fn missing<'a>(&self, want: &'a str) -> Vec<&'a str> {
         const OLD: &str = "user-library-read user-read-playback-state \
                            user-modify-playback-state user-read-currently-playing";
         if self.refresh_token.is_empty() {
@@ -333,7 +390,7 @@ impl Tokens {
         }
         let scope = self.scope.as_deref().unwrap_or(OLD);
         let have: std::collections::HashSet<&str> = scope.split_whitespace().collect();
-        SCOPES.split_whitespace().filter(|s| !have.contains(s)).collect()
+        want.split_whitespace().filter(|s| !have.contains(s)).collect()
     }
 }
 
@@ -354,8 +411,14 @@ impl Config {
     /// 讀設定。檔案在但解析失敗時，先把它改名成 `config.json.bad` 再回預設值 ——
     /// 否則下一次存檔會用預設值把使用者的設定整份蓋掉。
     pub fn load(path: &Path) -> Self {
+        Self::load_raw(path).for_platform()
+    }
+
+    fn load_raw(path: &Path) -> Self {
         let Ok(text) = std::fs::read_to_string(path) else {
-            return Self::default();
+            // 第一次執行：簡轉繁只在系統是繁中時預設開。測試的預設值不跟著電腦的語言變
+            let lyrics_traditional = cfg!(test) || crate::i18n::system() == crate::i18n::Lang::ZhTw;
+            return Self { lyrics_traditional, ..Default::default() };
         };
         match serde_json::from_str(&text) {
             Ok(cfg) => cfg,
@@ -366,6 +429,25 @@ impl Config {
                 Self::default()
             }
         }
+    }
+
+    /// Android 沒有的功能一律關掉（設定頁也不列）：MilkDrop、迷你視窗、系統列、工作列、
+    /// Discord、全螢幕切換、歌詞自動對齊（要錄 Spotify 的聲音）。欄位照留，設定檔格式跟電腦版一樣
+    fn for_platform(mut self) -> Self {
+        if cfg!(target_os = "android") {
+            self.viz_enabled = false;
+            self.mini_enabled = false;
+            self.close_to_tray = false;
+            self.taskbar_progress = false;
+            self.taskbar_title = false;
+            self.discord_presence = false;
+            self.start_fullscreen = false;
+            self.screen = None;
+            self.lyrics_autoalign = false;
+            self.lyrics_verify = false;
+            self.lyrics_wordfill = false;
+        }
+        self
     }
 }
 
@@ -477,6 +559,8 @@ fn real_config_roundtrip() {
 /// 去重是一句一句記的：只記「上一句」的話，兩種錯誤每幀交替時照樣灌，
 /// 灌到 256 KB 從頭寫，最早的那句原因反而被洗掉。
 pub fn diag(msg: &str) {
+    #[cfg(target_os = "android")]
+    crate::droid::log(msg);
     use std::collections::HashMap;
     use std::io::Write;
     use std::sync::Mutex;

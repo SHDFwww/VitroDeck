@@ -11,7 +11,7 @@ VitroDeck 本身的著作權與這些元件無關，各元件的權利屬於其�
 圖形驅動、媒體控制等 Windows 系統元件由使用者的作業系統提供，
 未包含在本執行檔內。
 
-共 304 個元件。
+共 305 個元件。
 ================================================================
 
 
@@ -86,24 +86,6 @@ Copyright (c) BYVoid and OpenCC contributors
 
 Apache License 2.0，全文見文末。
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
 
 ----------------------------------------------------------------
 TinySegmenter 模型 0.0.1（隨 tinysegmenter 0.1.1）
@@ -122,24 +104,6 @@ Redistribution and use in source and binary forms, with or without modification,
     * Neither the name of the <ORGANIZATION> nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
 
 THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
 
 
 ----------------------------------------------------------------
@@ -173,15 +137,15 @@ SOFTWARE.
 
 
 ----------------------------------------------------------------
-whisper.cpp b5454
+Open-Unmix（umxhq） 1.3
 授權：MIT
-來源：https://github.com/ggml-org/whisper.cpp
-「比對歌詞內容」用的語音辨識。不在 exe 內，打開這個功能時從 GitHub 下載 whisper-cli 與 DLL、從 Hugging Face 下載 ggml-small.bin（OpenAI Whisper 權重，MIT）。
+來源：https://github.com/sigsep/open-unmix-pytorch
+歌詞自動對齊的人聲分離模型：網路結構移植自 Open-Unmix；權重（vocals-b62c91ce.pth，https://zenodo.org/records/3370489 ，MIT）不在 exe 內，第一次用時從 Zenodo 下載。
 ----------------------------------------------------------------
 
 MIT License
 
-Copyright (c) 2023-2026 The ggml authors
+Copyright (c) 2019 Inria (Fabian-Robert Stöter, Antoine Liutkus)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -201,16 +165,17 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+
 ----------------------------------------------------------------
-Open-Unmix（umxhq） 1.3
+whisper.cpp b5454
 授權：MIT
-來源：https://github.com/sigsep/open-unmix-pytorch
-歌詞自動對齊的人聲分離模型：網路結構移植自 Open-Unmix；權重（vocals-b62c91ce.pth，https://zenodo.org/records/3370489 ，MIT）不在 exe 內，第一次用時從 Zenodo 下載。
+來源：https://github.com/ggml-org/whisper.cpp
+「比對歌詞內容」用的語音辨識。不在 exe 內，打開這個功能時從 GitHub 下載 whisper-cli 與 DLL、從 Hugging Face 下載 ggml-small.bin（OpenAI Whisper 權重，MIT）。
 ----------------------------------------------------------------
 
 MIT License
 
-Copyright (c) 2019 Inria (Fabian-Robert Stöter, Antoine Liutkus)
+Copyright (c) 2023-2026 The ggml authors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

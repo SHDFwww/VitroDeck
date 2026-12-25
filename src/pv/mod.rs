@@ -505,6 +505,47 @@ impl Pv {
         Some((g.view.clone(), 1.0 - smooth01(t), 1.0 + 0.03 * ease_out(t)))
     }
 
+    /// 換歌、換歌詞、換大小或風格就重新規劃，回傳這首的種子
+    fn sync_plan(&mut self, ly: &Lyrics, track: &str, look: Option<Look>, v2: bool, w: f32, h: f32) -> u64 {
+        // 簡繁方向也算進去：換介面語言後字形要重排
+        let key = format!("{}|{}|{}|{}|{}x{}|{:?}|{}|{:?}", track, ly.source, ly.provider, ly.synced.len(), w as u32, h as u32, look, v2,
+                          crate::zh::mode());
+        let seed = hash(track);
+        if key != self.cache_for {
+            self.cache_for = key;
+            self.lines.clear();
+            self.snap.clear();
+            self.captions.clear();
+            self.plan = plan::Plan::build(ly, seed, look, w, h, v2);
+        }
+        seed
+    }
+
+    /// 還沒進歌詞頁時先把正在唱的這句與下一句排好、字形做好（[`Pv::render`] 同一份快取，
+    /// `size` 要跟之後畫的那張一樣）。第一次進歌詞頁那一幀 PV 才不會多花 40 ms（手機實測）
+    #[allow(clippy::too_many_arguments)]
+    pub fn warm(&mut self, gpu: &Gpu, text: &mut Text, size: (u32, u32), ly: &Lyrics, track: &str, look: Option<Look>, v2: bool, ms: i64) {
+        // 規劃要切詞：詞典還在背景建就先不做，不然封面流會停下來等
+        if !seg::ready() {
+            return;
+        }
+        let (w, h) = gfx::logical(size.0, size.1);
+        let seed = self.sync_plan(ly, track, look, v2, w, h);
+        let Some(c) = crate::scene_now::current_line(ly, ms) else { return };
+        self.lines.retain(|&k, _| k + 2 >= c && k <= c + 1);
+        for i in c..=c + 1 {
+            self.line(text, ly, i, seed, w, h);
+        }
+        self.atlas.begin();
+        for l in self.lines.values() {
+            for p in &l.lay.glyphs {
+                if let Some(gk) = l.g[p.i].key {
+                    self.atlas.get(gpu, gk, |kk| text.raster(kk));
+                }
+            }
+        }
+    }
+
     /// 這一句的構圖，沒算過就算
     fn line(&mut self, text: &mut Text, ly: &Lyrics, i: usize, seed: u64, w: f32, h: f32) -> Option<&Line> {
         if let std::collections::hash_map::Entry::Vacant(slot) = self.lines.entry(i) {
@@ -539,15 +580,7 @@ impl Pv {
         seg::keep();
         let (w, h) = gfx::logical(target.width, target.height);
         let ly = inp.lyrics;
-        let key = format!("{}|{}|{}|{}|{}x{}|{:?}|{}", inp.track, ly.source, ly.provider, ly.synced.len(), w as u32, h as u32, inp.look, inp.v2);
-        let seed = hash(inp.track);
-        if key != self.cache_for {
-            self.cache_for = key;
-            self.lines.clear();
-            self.snap.clear();
-            self.captions.clear();
-            self.plan = plan::Plan::build(ly, seed, inp.look, w, h, inp.v2);
-        }
+        let seed = self.sync_plan(ly, inp.track, inp.look, inp.v2, w, h);
         self.atlas.begin();
         let ms = inp.ms;
 

@@ -5,11 +5,19 @@
 //! 按鈕上的進度不會自己走，要一直送。主視窗縮小時停畫，但事件迴圈還是每 `PARK_POLL`
 //! 醒一次（`about_to_wait`），所以縮著的時候進度照樣會動。
 
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use std::time::{Duration, Instant};
 
+use crate::zh::Mode;
+
+#[cfg(windows)]
 use windows::Win32::Foundation::HWND;
+#[cfg(windows)]
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
+#[cfg(windows)]
 use windows::Win32::UI::Shell::{ITaskbarList3, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, TaskbarList};
+#[cfg(windows)]
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
@@ -50,17 +58,22 @@ fn due(sent: Option<(Show, Instant)>, show: Show, now: Instant) -> bool {
 
 #[derive(Default)]
 pub struct Taskbar {
+    #[cfg(windows)]
     list: Option<ITaskbarList3>,
     /// 建不起來（Explorer 沒在跑之類）就不再試
     broken: bool,
     /// 上次送出的與送的時間
     sent: Option<(Show, Instant)>,
     /// 上次換標題時的（設定、簡轉繁、歌手、歌名）。設定關著時一律記成 (false, false, "", "")
-    titled: Option<(bool, bool, String, String)>,
+    titled: Option<(bool, Mode, String, String)>,
 }
 
 impl Taskbar {
-    /// 每次事件迴圈醒來都可以叫，要不要真的送由 [`due`] 決定
+    /// 每次事件迴圈醒來都可以叫，要不要真的送由 [`due`] 決定。Android 沒有工作列，什麼都不做
+    #[cfg(not(windows))]
+    pub fn update(&mut self, _window: &Window, _show: Show) {}
+
+    #[cfg(windows)]
     pub fn update(&mut self, window: &Window, show: Show) {
         let now = Instant::now();
         if !due(self.sent, show, now) {
@@ -93,9 +106,9 @@ impl Taskbar {
     }
 
     /// 視窗標題要換成什麼，跟上次一樣就 `None`。每幀都會叫，所以先比原文，
-    /// 有變才轉繁體、組字串（轉繁體要查字典）。設定關著時換歌不算變
-    pub fn title(&mut self, on: bool, zh: bool, artist: &str, title: &str) -> Option<String> {
-        let key = if on { (true, zh, artist, title) } else { (false, false, "", "") };
+    /// 有變才轉換、組字串（簡繁轉換要查字典）。設定關著時換歌不算變
+    pub fn title(&mut self, on: bool, zh: Mode, artist: &str, title: &str) -> Option<String> {
+        let key = if on { (true, zh, artist, title) } else { (false, Mode::Keep, "", "") };
         if self.titled.as_ref().is_some_and(|(o, z, a, t)| (*o, *z, a.as_str(), t.as_str()) == key) {
             return None;
         }
@@ -104,16 +117,17 @@ impl Taskbar {
     }
 }
 
-/// 工作列按鈕上的字：設定開著、有歌時是「歌手 - 歌名」（跟畫面上一樣照 `zh` 轉繁體），其他時候是 VitroDeck
-fn label(on: bool, zh: bool, artist: &str, title: &str) -> String {
+/// 工作列按鈕上的字：設定開著、有歌時是「歌手 - 歌名」（跟畫面上一樣照 `zh` 做簡繁轉換），其他時候是 VitroDeck
+fn label(on: bool, zh: Mode, artist: &str, title: &str) -> String {
     let (artist, title) = (artist.trim(), title.trim());
     if !on || title.is_empty() {
         return "VitroDeck".into();
     }
-    let show = |s: &str| zh.then(|| crate::zh::to_trad(s)).flatten().unwrap_or_else(|| s.to_string());
+    let show = |s: &str| crate::zh::convert(zh, s).unwrap_or_else(|| s.to_string());
     if artist.is_empty() { show(title) } else { format!("{} - {}", show(artist), show(title)) }
 }
 
+#[cfg(windows)]
 fn hwnd_of(window: &Window) -> Option<HWND> {
     match window.window_handle().ok()?.as_raw() {
         RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut _)),
@@ -121,6 +135,7 @@ fn hwnd_of(window: &Window) -> Option<HWND> {
     }
 }
 
+#[cfg(windows)]
 fn create() -> Option<ITaskbarList3> {
     unsafe {
         // winit 開拖放時已經用 OleInitialize 把主執行緒設成 STA，再叫一次只會回 S_FALSE
@@ -160,22 +175,23 @@ mod tests {
 
     #[test]
     fn 標題是歌手與歌名_關掉或沒歌是程式名() {
-        assert_eq!(label(true, false, "周杰伦", "晴天"), "周杰伦 - 晴天");
-        assert_eq!(label(true, true, "周杰伦", "晴天"), "周杰倫 - 晴天");
+        assert_eq!(label(true, Mode::Keep, "周杰伦", "晴天"), "周杰伦 - 晴天");
+        assert_eq!(label(true, Mode::Trad, "周杰伦", "晴天"), "周杰倫 - 晴天");
+        assert_eq!(label(true, Mode::Simp, "周杰倫", "晴天"), "周杰伦 - 晴天");
         // 沒有歌手（像某些 podcast）就只放歌名
-        assert_eq!(label(true, true, " ", "第 12 集"), "第 12 集");
-        assert_eq!(label(true, true, "A", ""), "VitroDeck");
-        assert_eq!(label(false, true, "周杰伦", "晴天"), "VitroDeck");
+        assert_eq!(label(true, Mode::Trad, " ", "第 12 集"), "第 12 集");
+        assert_eq!(label(true, Mode::Trad, "A", ""), "VitroDeck");
+        assert_eq!(label(false, Mode::Trad, "周杰伦", "晴天"), "VitroDeck");
     }
 
     #[test]
     fn 標題有變才換() {
         let mut tb = Taskbar::default();
-        assert_eq!(tb.title(true, true, "A", "B").as_deref(), Some("A - B"));
-        assert_eq!(tb.title(true, true, "A", "B"), None);
-        assert_eq!(tb.title(true, true, "A", "C").as_deref(), Some("A - C"));
-        assert_eq!(tb.title(false, true, "A", "C").as_deref(), Some("VitroDeck"));
-        assert_eq!(tb.title(false, true, "A", "D"), None, "關著時換歌不用重設");
-        assert_eq!(tb.title(true, true, "A", "D").as_deref(), Some("A - D"));
+        assert_eq!(tb.title(true, Mode::Trad, "A", "B").as_deref(), Some("A - B"));
+        assert_eq!(tb.title(true, Mode::Trad, "A", "B"), None);
+        assert_eq!(tb.title(true, Mode::Trad, "A", "C").as_deref(), Some("A - C"));
+        assert_eq!(tb.title(false, Mode::Trad, "A", "C").as_deref(), Some("VitroDeck"));
+        assert_eq!(tb.title(false, Mode::Trad, "A", "D"), None, "關著時換歌不用重設");
+        assert_eq!(tb.title(true, Mode::Trad, "A", "D").as_deref(), Some("A - D"));
     }
 }

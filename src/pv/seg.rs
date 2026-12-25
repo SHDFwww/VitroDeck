@@ -5,6 +5,7 @@
 //! 再照詞性把詞併成類似文節的詞組（[`zh_words`]）：「的、了、著」、方位詞黏回前一個詞，
 //! 副詞、介詞、助動詞、數量詞黏到後一個詞。
 
+use crate::sync::lock;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -28,7 +29,7 @@ static DICT: Mutex<Dict> = Mutex::new(Dict { j: None, used: None, building: fals
 static BUILD: Mutex<()> = Mutex::new(());
 
 fn dict() -> MutexGuard<'static, Dict> {
-    DICT.lock().unwrap_or_else(|e| e.into_inner())
+    lock(&DICT)
 }
 
 fn jieba() -> Arc<Jieba> {
@@ -39,7 +40,7 @@ fn jieba() -> Arc<Jieba> {
             return j.clone();
         }
     }
-    let _b = BUILD.lock().unwrap_or_else(|e| e.into_inner());
+    let _b = lock(&BUILD);
     // 等鎖的這段時間別人可能已經建好了
     if let Some(j) = dict().j.clone() {
         return j;
@@ -69,6 +70,11 @@ fn janitor() {
             return;
         }
     }
+}
+
+/// 詞典建好了沒（還在背景建的話，現在切詞會停下來等它）
+pub fn ready() -> bool {
+    dict().j.is_some()
 }
 
 /// PV 每畫一幀叫一次：記下還在用；詞典不在就在背景先建。

@@ -112,7 +112,7 @@ fn noise2d(gpu: &Gpu, size: u32, cell: u32, rng: &mut Rng, label: &str) -> Arc<w
             data.extend_from_slice(&c);
         }
     }
-    crate::gfx::upload_rgba_linear(gpu, size, size, &data, label)
+    crate::gfx::upload_rgba(gpu, size, size, &data, label)
 }
 
 fn noise3d(gpu: &Gpu, size: u32, cell: u32, rng: &mut Rng, label: &str) -> Arc<wgpu::TextureView> {

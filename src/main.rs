@@ -7,6 +7,13 @@
 //!   `--shot <檔> [場景]`   離屏算一張圖存檔（原生沒有 DevTools，這是驗證手段）
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Android 版關掉了不少電腦專屬功能（迷你視窗、對齊、燈條……），它們留下的未使用警告不是問題
+#![cfg_attr(target_os = "android", allow(dead_code, unused_variables, unreachable_code))]
+
+// Android 版：Windows 專屬的模組換成 plat/ 底下同介面的替身，MilkDrop 不編進去
+#[cfg(target_os = "android")]
+#[path = "plat/droid.rs"]
+mod droid;
 
 mod albums;
 mod align;
@@ -14,26 +21,44 @@ mod alignrec;
 mod anim;
 mod art;
 mod audio;
+mod canvas;
+mod catalog;
 mod config;
+#[cfg_attr(target_os = "android", path = "plat/clipboard.rs")]
 mod clipboard;
 mod cover;
+#[cfg_attr(target_os = "android", path = "plat/discord.rs")]
 mod discord;
+#[cfg(not(target_os = "android"))]
 mod eel;
+#[cfg(not(target_os = "android"))]
 mod extract;
+#[cfg(test)]
+mod fakeapi;
 mod gfx;
+mod hub;
+mod i18n;
 mod icons;
+#[cfg_attr(target_os = "android", path = "plat/instance.rs")]
 mod instance;
+#[cfg_attr(target_os = "android", path = "plat/layered.rs")]
 mod layered;
 mod lead;
 mod ledfeed;
 mod ledglow;
 mod glass;
 mod lyrics;
+mod media;
+#[cfg(not(target_os = "android"))]
+mod mediakeys;
+#[cfg(not(target_os = "android"))]
 mod milk;
+#[cfg(not(target_os = "android"))]
 mod milkasset;
 mod mini;
 mod oauth;
 mod player;
+#[cfg(not(target_os = "android"))]
 mod preset;
 mod prefs;
 mod pv;
@@ -42,6 +67,8 @@ mod scene_about;
 mod scene_notes;
 mod scene_flow;
 mod scene_help;
+mod scene_hub;
+mod scene_licenses;
 mod scene_now;
 mod scene_search;
 mod scene_settings;
@@ -51,21 +78,37 @@ mod scene_setup;
 mod scene_viz;
 mod search;
 mod settings;
+#[cfg(not(target_os = "android"))]
 mod shader;
+#[cfg(not(target_os = "android"))]
 mod shot;
+#[cfg_attr(target_os = "android", path = "plat/smtc.rs")]
 mod smtc;
+#[cfg_attr(target_os = "android", path = "plat/soloist.rs")]
+mod soloist;
+#[cfg(not(target_os = "android"))]
+mod solosetup;
 mod spotify;
+mod sync;
+#[cfg_attr(target_os = "android", path = "plat/viz.rs")]
 mod viz;
+mod viz_cat;
 mod vinyl;
+#[cfg_attr(target_os = "android", path = "plat/vsync.rs")]
+mod vsync;
+mod webjobs;
 mod text;
 mod taskbar;
 mod theme;
+#[cfg_attr(target_os = "android", path = "plat/tray.rs")]
 mod tray;
 mod update;
+mod unzip;
 mod ui;
 mod widgets;
 mod zh;
 
+use i18n::{tr, trf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -115,19 +158,23 @@ impl BgFade {
     }
 }
 
-/// 強調色跟著現在播的封面。換歌時跟背景一樣淡 0.7 秒過去。
-/// `None` 的意思一律是「調色盤的綠」：沒在播、封面是灰階、設定關掉。
-#[derive(Default)]
-struct AccentFade {
+/// 從封面取的一組顏色，換歌時跟背景一樣淡 0.7 秒過去。每張封面只取一次。
+/// 強調色一組 RGB、流動背景四組 [`scene_now::Hues`]，都是 `N` 組 `M` 個數字
+struct CoverFade<const N: usize, const M: usize> {
     /// 已經取過色的封面（網址或 SMTC 的曲目 id）
     key: String,
     tried: Option<Instant>,
-    from: Option<[f32; 3]>,
-    to: Option<[f32; 3]>,
+    from: [[f32; M]; N],
+    /// `None` = 沒有顏色可用，畫面照各自的預設
+    to: Option<[[f32; M]; N]>,
     t0: Option<Instant>,
 }
 
-impl AccentFade {
+impl<const N: usize, const M: usize> CoverFade<N, M> {
+    fn new() -> Self {
+        Self { key: String::new(), tried: None, from: [[0.0; M]; N], to: None, t0: None }
+    }
+
     /// 封面還沒下載好就一秒後再試，跟迷你視窗的 `want_tint` 一樣
     fn want(&mut self, key: &str) -> bool {
         if self.key == key || self.tried.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
@@ -137,34 +184,35 @@ impl AccentFade {
         true
     }
 
-    fn aim(&mut self, key: &str, c: Option<[f32; 3]>) {
+    /// 換成 `to`，從 `from` 淡過去；`from` 是 `None` 就直接到位
+    fn aim(&mut self, key: &str, to: Option<[[f32; M]; N]>, from: Option<[[f32; M]; N]>) {
         self.key = key.to_string();
         self.tried = None;
-        if c != self.to {
-            self.from = Some(self.now());
-            self.to = c;
-            self.t0 = Some(Instant::now());
+        if to != self.to {
+            self.t0 = from.map(|f| {
+                self.from = f;
+                Instant::now()
+            });
+            self.to = to;
         }
     }
 
-    /// 這一幀的顏色。淡完之後回 `to` 本身，`None` 就原封不動地交回調色盤
-    fn current(&mut self) -> Option<[f32; 3]> {
+    /// 這一幀的顏色。`none` 是沒有顏色時的樣子，淡入淡出要用；
+    /// 淡完之後回 `to` 本身，`None` 就原封不動地交回去
+    fn current(&self, none: [[f32; M]; N]) -> Option<[[f32; M]; N]> {
         let t = self.t0.map_or(1.0, |t0| t0.elapsed().as_secs_f32() / BG_FADE_S);
         if t >= 1.0 {
-            self.t0 = None;
             return self.to;
         }
-        let green = theme::palette().accent;
-        let a = self.from.unwrap_or([green[0], green[1], green[2]]);
-        let b = self.to.unwrap_or([green[0], green[1], green[2]]);
-        let k = anim::EASE.at(t);
-        Some([0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * k))
+        let (a, b, k) = (self.from, self.to.unwrap_or(none), anim::EASE.at(t));
+        Some(std::array::from_fn(|i| std::array::from_fn(|j| a[i][j] + (b[i][j] - a[i][j]) * k)))
     }
+}
 
-    fn now(&mut self) -> [f32; 3] {
-        let g = theme::palette().accent;
-        self.current().unwrap_or([g[0], g[1], g[2]])
-    }
+/// 強調色的「沒有顏色」：沒在播、封面是灰階、設定關掉，都是調色盤的綠
+fn accent_none() -> [[f32; 3]; 1] {
+    let g = theme::palette().accent;
+    [[g[0], g[1], g[2]]]
 }
 
 /// 視圖轉場。封面流 ⇄ 歌詞頁是共享元素：中央那張封面由替身飛過去，
@@ -185,6 +233,8 @@ struct Trans {
     /// 按下去那一刻的 chrome。離開歌詞頁的途中 PV 左欄照這個畫：到了封面流控制列會升起來，
     /// 跟著升的話留在原地淡出的唱片會一邊變大
     chrome0: f32,
+    /// 封面流 ⇄ 歌詞頁：淡入淡出的封面流已經畫進 layer 了，之後的疊合都拿這張（見 `frozen`）
+    snap: bool,
 }
 
 struct Fly {
@@ -217,6 +267,33 @@ impl Trans {
     /// 封面流 ⇄ 歌詞頁（不論有沒有替身），控制列要收下去或升上來
     fn tucks(&self) -> bool {
         matches!((self.from, self.to), (View::Browse, View::Now) | (View::Now, View::Browse))
+    }
+
+    /// (上層, 底層)：封面流 ⇄ 歌詞頁時封面流一定在上層，歌詞頁墊底（Python 版也是封面流在淡）
+    fn views(&self) -> (View, View) {
+        if self.shared || self.tucks() { (View::Browse, View::Now) } else { (self.from, self.to) }
+    }
+
+    /// 上層（封面流）只畫一次、整段淡入淡出都疊同一張：兩頁一起即時畫，手機一幀要 30 ms
+    /// （封面流 12 ms＋歌詞頁 PV 15 ms，12-07 實測），疊一張畫好的只要 2 ms。
+    /// 代價是控制列在淡的那一小段不跟著滑，那張照最後的位置畫（見 `bar_dy`）
+    fn frozen(&self) -> bool {
+        self.shared || self.tucks()
+    }
+
+    /// 上層這一刻的不透明度
+    fn top_alpha(&self) -> f32 {
+        use anim::{phase, EASE};
+        let t = self.t();
+        if self.shared || self.tucks() {
+            if self.to == View::Now {
+                1.0 - EASE.at(phase(t, 0.0, 0.34 * 0.62))
+            } else {
+                EASE.at(phase(t, 0.1, 0.34 * 0.62))
+            }
+        } else {
+            1.0 - EASE.at(phase(t, 0.0, 0.34 * 0.7))
+        }
     }
 }
 
@@ -301,7 +378,7 @@ fn pulse_fx(t0: Instant) -> Option<(f32, f32)> {
 }
 
 /// 從別的執行緒丟進 winit 事件迴圈的事。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum UserEv {
     /// 第二份啟動了：把這份叫到前面
     Activate,
@@ -309,7 +386,16 @@ enum UserEv {
     Tray(tray::Cmd),
     /// 更新裝好了、新版已經叫起來：這份結束
     UpdateReady,
+    /// Android 的返回鍵、輸入框
+    #[cfg(target_os = "android")]
+    Droid(droid::Ev),
 }
+
+/// Android 輸入框是哪一個（`droid::text_ask` 的 kind）
+#[cfg(target_os = "android")]
+const TEXT_SEARCH: i32 = 0;
+#[cfg(target_os = "android")]
+const TEXT_CLIENT_ID: i32 = 1;
 
 /// F11 的三段：視窗、這個螢幕、跨所有螢幕。
 ///
@@ -348,9 +434,22 @@ impl ScreenMode {
 /// 是照 720 高設計的，再小就超出視窗
 const MAIN_MIN: (f32, f32) = (960.0, 640.0);
 
+/// 主畫面實際算圖的解析度是視窗的幾倍。手機螢幕 3200×1440 全解析度畫，GPU 一幀要 20 ms，
+/// 轉場兩頁疊著畫要 35 ms 以上（每秒不到 30 幀）；畫小一點交給手機的硬體縮放放大，字還是夠清楚
+const RENDER_K: f32 = if cfg!(target_os = "android") { 0.75 } else { 1.0 };
+
+/// 視窗實體大小 → 交換鏈與離屏畫布的大小
+fn render_size(w: u32, h: u32) -> (u32, u32) {
+    (((w as f32 * RENDER_K).round() as u32).max(1), ((h as f32 * RENDER_K).round() as u32).max(1))
+}
+
 /// 主視窗這一幀的縮放：系統縮放 × 介面倍率，全螢幕放不下 `MAIN_MIN` 時降到放得下（見 `gfx::zoomed_fit`）
 fn main_scale(w: &Window) -> f32 {
     let sz = w.inner_size();
+    // 手機照系統縮放 × 介面大小，不設上限（橫放 100% 約 914×411 邏輯像素，版面自己收）
+    if cfg!(target_os = "android") {
+        return gfx::zoomed(w.scale_factor()) * RENDER_K;
+    }
     gfx::zoomed_fit(w.scale_factor(), (sz.width, sz.height), MAIN_MIN)
 }
 
@@ -401,6 +500,8 @@ const IDLE_HIDE: Duration = Duration::from_millis(3000);
 /// 量過：180 Hz 全速閒置時一顆核心的 25～34%，成本跟幀率成正比（第 7 階段）
 const IDLE_FPS: f32 = 60.0;
 const IDLE_AFTER: Duration = Duration::from_millis(3000);
+/// 封面流滑完多久，收合的左段換回正在播的歌
+const FLOW_PEEK: Duration = Duration::from_millis(4000);
 
 /// 沒在播又沒人動多久之後降到幾 fps（從 `IDLE_AFTER` 的 60 接著往下），最後一段過了就停畫。
 /// 分段是因為一下子停住的話，PV 的光粒、流光會直接凍在半空中，很突兀
@@ -481,7 +582,9 @@ impl PvSnap {
 }
 
 struct Render {
-    surface: wgpu::Surface<'static>,
+    /// Android 切到背景時系統會收回視窗，這時是 `None`（[`App::suspended`] 丟掉、`resumed` 重建）；
+    /// GPU 裝置與其他資源都留著
+    surface: Option<wgpu::Surface<'static>>,
     surf_config: wgpu::SurfaceConfiguration,
     gpu: gfx::Gpu,
     target: gfx::Offscreen,
@@ -527,6 +630,41 @@ struct Drill {
     at: usize,
 }
 
+/// 觸控：一隻手指當滑鼠用，其他手指不理
+struct Finger {
+    id: u64,
+    /// 按下的位置與上一次的位置（邏輯像素）
+    start: (f32, f32),
+    last: (f32, f32),
+    mode: FingerMode,
+    /// 滑的速度與上一次移動的時間：封面流是張／秒（往右滑為負），放手時用來決定停在哪一張；
+    /// 授權全文是邏輯像素／秒（往上推為正），放手後繼續滑
+    vel: f32,
+    at: Instant,
+    /// 按下時歌詞頁的左欄收著：點一下是把它叫出來，不是跳到那一句；滑動捲歌詞時它繼續收著
+    folded: bool,
+}
+
+impl Finger {
+    /// 放手時的速度。放手前停住一下再放的話不算甩
+    fn release_vel(&self) -> f32 {
+        if self.at.elapsed().as_secs_f32() > 0.12 { 0.0 } else { self.vel }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FingerMode {
+    /// 還沒決定：放開時沒移動多少就是點一下
+    Tap,
+    /// 按在進度條、音量上：按下當下就送出按鍵，跟滑鼠拖曳一樣
+    Drag,
+    /// 移動超過門檻：換算成滾輪（封面流左右、歌詞與清單上下）
+    Scroll,
+}
+
+/// 手指移動多少（邏輯像素）以上就不算點一下
+const TAP_SLOP: f32 = 10.0;
+
 struct App {
     window: Option<Arc<Window>>,
     r: Option<Render>,
@@ -542,6 +680,8 @@ struct App {
     positioned: bool,
     /// 使用者自己動過捲軸／點過封面。動過之後就不再自動跳位。
     user_touched: bool,
+    /// 使用者最後一次自己滑封面流（左段收合時，這之後幾秒改顯示中間那張）
+    flow_moved: Option<Instant>,
     /// 正在播、但不在收藏裡的那張專輯。不插的話使用者會看到
     /// 「明明在播卻找不到它在哪」。
     ghost: Option<spotify::Album>,
@@ -590,7 +730,11 @@ struct App {
     /// 背景換圖的交叉淡化，封面流與歌詞頁各一份
     bg_flow: BgFade,
     bg_now: BgFade,
-    accent: AccentFade,
+    /// 流動背景（設定 `lyrics_flow`）：封面的顏色、流了幾秒、現在流多快（暫停時慢慢停）
+    bg_hues: CoverFade<4, 2>,
+    flow_t: f64,
+    flow_v: f64,
+    accent: CoverFade<1, 3>,
     /// 展開／收起曲目的縮放淡出（Python 版的 swapFlow）
     swap: Option<Swap>,
     trans: Option<Trans>,
@@ -645,6 +789,9 @@ struct App {
     chrome_t: f32,
     /// 一般歌詞頁換成文字 PV 的進度（1 = PV）。目標是 `pv_want`
     pv_mix: anim::Tween,
+    /// 一般歌詞頁的左欄跟著控制列收起來的程度（1 = 滑鼠停著就整欄收掉，設定 `lyrics_fold`）。
+    /// 實際收多少還要乘上控制列收了多少，見 `fold`
+    fold_t: anim::Tween,
     /// 現在該不該是 PV：開著、這首的歌詞有時間軸、切歌後待滿 `pv::HOLD_S`
     /// （v2 演著的時候切歌不用待，見 `pv_carry`）
     pv_want: bool,
@@ -674,7 +821,7 @@ struct App {
     /// 畫面上最後一次有東西該動的時間：播放中、換歌、提示、視窗被叫回來。
     /// 跟 `last_input` 取較近的那個，算沒在播又沒人動多久（`CALM`）
     stir: Instant,
-    /// 文字 PV 演出中、控制列收起來時把游標藏起來（動一下滑鼠控制列出來，游標也跟著出來）
+    /// 文字 PV 演出中（或左欄自動收起時）、控制列收起來就把游標藏起來（動一下滑鼠控制列出來，游標也跟著出來）
     cursor_hidden: bool,
     /// 主視窗停畫中（縮小、或暫停太久）。迷你視窗與設定視窗照常
     parked: Option<Parked>,
@@ -691,6 +838,8 @@ struct App {
     /// 關於面板（I）。`about_confirm`：中斷連結按過一次，等第二次
     about_open: bool,
     about_confirm: bool,
+    /// 授權全文（Android，從關於面板開；關掉回到關於）
+    licenses: Option<scene_licenses::View>,
     /// 更新內容彈窗：換了新版第一次啟動時開，關掉才記「看過了」（[`scene_notes`]）
     notes_open: bool,
     /// 裝置選單（D）。跟設定面板一樣是疊層，清單本身在 `Shared::devices`。
@@ -727,11 +876,27 @@ struct App {
     /// 開搜尋框之前中央那張，Esc 要回到它
     search_keep: Option<String>,
     picker: Option<Picker>,
+    /// 瀏覽面板（設定 `browse`）與它打開的時刻
+    hub: hub::Hub,
+    /// 瀏覽面板、待播清單出現到幾成。關掉以後還會畫到滑出去為止
+    hub_t: anim::Tween,
+    side_t: anim::Tween,
+    hub_fit: scene_search::FitCache,
+    /// 上次跟瀏覽面板對過的「這首收藏了沒」
+    hub_liked: (String, Option<bool>),
+    /// 面板裡有輸入框，輸入法開著
+    hub_ime: bool,
+    hub_bar: bool,
     /// 游標閃爍的時間基準。打字時重設 —— 打字中的游標要一直亮著，
     /// 停下來才開始閃，這是所有輸入框的手感。
     caret_t: Instant,
 
     last: Instant,
+    /// 有限幀時，上一幀「預定」開始的時刻。下一幀從這裡加一格，不從實際醒來的時刻加：
+    /// `sleep` 每次都會多睡零點幾毫秒，累積起來 60 幀會變 58，每秒有兩三幀多停一格，看起來就是抖
+    due: Option<Instant>,
+    /// 直接等視窗那台螢幕的垂直同步（交換鏈是 Mailbox 時才用，見 [`vsync`]）
+    vsync: vsync::VSync,
     /// 畫面更新率上限（0 = 不限，跟著 vsync）。
     ///
     /// WebView2 那版被瀏覽器的 rAF 綁在 60，原生版預設是螢幕的更新率
@@ -751,6 +916,10 @@ struct App {
     prof_cpu: (Duration, Duration),
     /// draw 裡等下一張畫布（垂直同步）的總時間。draw 的時間要扣掉它才是真的在做事
     prof_wait: Duration,
+    /// `VITRO_PROF`：這三秒內每次送出畫面的時刻，算間隔穩不穩用
+    prof_at: Vec<Instant>,
+    /// 手指按著的那一隻（觸控螢幕）。見 [`App::on_touch`]
+    touch: Option<Finger>,
 }
 
 impl App {
@@ -904,6 +1073,14 @@ impl App {
         }
         match key {
             Key::Named(NamedKey::Escape) => self.close_search(false),
+            // 收藏裡找不到：帶著這串字去整個 Spotify 找
+            Key::Named(NamedKey::Enter) if hub::on() && self.filtered.as_ref().is_some_and(|f| f.is_empty()) => {
+                let q = self.filter_q.clone();
+                self.close_search(false);
+                if self.open_hub(None) {
+                    self.hub.search_for(&q);
+                }
+            }
             Key::Named(NamedKey::Enter) => {
                 self.close_search(true);
                 if self.album_count() > 0 {
@@ -941,6 +1118,166 @@ impl App {
                 self.search_changed();
             }
             _ => {}
+        }
+    }
+
+    // ---------------------------------------------------------------- 瀏覽面板
+
+    /// 打開瀏覽面板。`tab` 沒給就停在上次那頁。回傳有沒有開成
+    fn open_hub(&mut self, tab: Option<hub::Tab>) -> bool {
+        if !hub::on() {
+            return false;
+        }
+        let Some(sp) = self.player.sp.get().filter(|s| s.logged_in()).cloned() else {
+            self.toast(tr("還沒登入 Spotify（按 , 開設定登入）"));
+            return false;
+        };
+        if self.search.is_some() {
+            self.close_search(false);
+        }
+        if self.picker.is_some() {
+            self.close_picker(false);
+        }
+        (self.settings_open, self.help_open, self.devices_open) = (false, false, false);
+        self.caret_t = Instant::now();
+        self.hub.show(tab, &sp, &self.library);
+        true
+    }
+
+    /// 控制列的待播：開關右側那塊。不擋底下的東西，也不管瀏覽面板開著沒
+    fn toggle_side(&mut self) {
+        if self.side_shown() {
+            self.hub.close_side();
+            return;
+        }
+        let Some(sp) = self.player.sp.get().filter(|s| s.logged_in()).cloned() else {
+            self.toast(tr("還沒登入 Spotify（按 , 開設定登入）"));
+            return;
+        };
+        if self.hub.open && !self.beside() {
+            self.hub.close();
+        }
+        self.hub.show_side(&sp, &self.library);
+    }
+
+    /// 待播清單現在看得到嗎。只在封面流那頁，去別頁、視窗太窄被瀏覽面板擋住時先藏著，回來還在
+    fn side_shown(&self) -> bool {
+        self.hub.side && self.view == View::Browse && (!self.hub.open || self.beside())
+    }
+
+    fn beside(&self) -> bool {
+        self.r.as_ref().is_some_and(|r| scene_hub::beside(gfx::logical(r.target.width, r.target.height).0, text::pref_scale()))
+    }
+
+    /// 控制列的搜尋：開著同一頁就關掉
+    fn toggle_hub(&mut self, tab: hub::Tab) {
+        if self.hub.open && self.hub.tab == tab && self.hub.stack.is_empty() {
+            self.hub.close();
+        } else {
+            self.open_hub(Some(tab));
+        }
+    }
+
+    /// 歌詞頁點了歌手或專輯：打開它的頁面
+    fn open_now_page(&mut self, artist: bool) {
+        let Some((id, song)) = self.player.shared.now.lock().ok().and_then(|g| {
+            let n = g.as_ref()?;
+            let a = spotify::Album {
+                uri: n.track_uri.clone(),
+                name: n.title.clone(),
+                artist: n.artist.clone(),
+                album: n.album.clone(),
+                album_uri: n.album_uri.clone(),
+                kind: "track".into(),
+                ..Default::default()
+            };
+            Some((n.id.clone(), a))
+        }) else {
+            return;
+        };
+        let uri = self.player.shared.meta.lock().ok().filter(|m| m.id == id).map(|m| m.uri.clone()).unwrap_or_default();
+        let song = if song.uri.is_empty() { spotify::Album { uri, ..song } } else { song };
+        if !self.open_hub(None) {
+            return;
+        }
+        self.hub.stack.clear();
+        if artist {
+            self.hub.open_artist(&song);
+        } else {
+            self.hub.open_album(&song);
+        }
+    }
+
+    /// 每一幀：收網路回來的東西、把面板要做的事做掉
+    fn pump_hub(&mut self, dt: f32) {
+        if !hub::on() {
+            return;
+        }
+        if let Some(sp) = self.player.sp.get() {
+            let sh = &self.player.shared;
+            let rev = sh.queue_rev.load(std::sync::atomic::Ordering::Relaxed);
+            self.hub.tick(dt, sp, (rev, &|| sync::lock(&sh.queue).clone()));
+        }
+        // 控制列的愛心按了、別的裝置改了：面板那邊的跟著換
+        let liked = self.player.shared.meta.lock().ok().map(|m| (m.uri.clone(), m.liked)).unwrap_or_default();
+        if liked != self.hub_liked {
+            if let (true, Some(on)) = (liked.0.starts_with("spotify:track:"), liked.1) {
+                self.hub.saved.insert(liked.0.clone(), on);
+            }
+            self.hub_liked = liked;
+        }
+        for a in std::mem::take(&mut self.hub.out) {
+            match a {
+                hub::Act::Cmd(c) => {
+                    let _ = self.player.tx.send(c);
+                }
+                hub::Act::Toast(s) => self.toast(s),
+                hub::Act::Forget(uri) => {
+                    self.track_cache.remove(&uri);
+                    let _ = self.player.tx.send(player::Cmd::Forget(uri));
+                }
+                hub::Act::Liked(uri, on) => {
+                    if let Ok(mut m) = self.player.shared.meta.lock()
+                        && m.uri == uri
+                    {
+                        m.liked = Some(on);
+                    }
+                    self.forget_liked();
+                }
+            }
+        }
+        let typing = self.hub.typing();
+        if typing != self.hub_ime {
+            self.hub_ime = typing;
+            if typing || (self.search.is_none() && self.picker.is_none()) {
+                self.set_ime(typing);
+            }
+        }
+        if self.hub.open || self.side_shown() {
+            // 還在等網路、還在捲就不要降幀停畫
+            if self.hub.busy() {
+                self.stir = Instant::now();
+            }
+            // 清單自己會捲、會換，滑鼠不動底下的東西也會不一樣
+            if self.cursor_in && self.seek_drag.is_none() && !self.vol_drag {
+                self.hover = self.hit_test();
+            }
+        }
+    }
+
+    /// 「已按讚的歌曲」變了，展開過的曲目要重抓
+    fn forget_liked(&mut self) {
+        self.track_cache.retain(|k, _| !spotify::is_liked_songs(k));
+        for a in self.library.iter().filter(|a| a.is_liked_songs()) {
+            let _ = self.player.tx.send(player::Cmd::Forget(a.uri.clone()));
+        }
+    }
+
+    /// 拖著列改順序：游標現在在清單的哪裡
+    fn drag_hub(&mut self) {
+        if self.hub.drag.is_some() {
+            let y = (self.cursor.1 - self.hub.area.y) / self.hub.scale.max(0.1);
+            self.hub.drag_to(y);
         }
     }
 
@@ -1086,7 +1423,9 @@ impl App {
 
     /// 輸入法開關。**只有打字框開著的時候才開** —— 平常開著的話，
     /// 中文輸入法會把 s、k、r 這些快捷鍵吃進組字框裡，按了沒反應。
+    /// Android 不開：字由系統輸入框（`droid::text_ask`）打，視窗自己開輸入法的話鍵盤會接到主畫面
     fn set_ime(&mut self, on: bool) {
+        #[cfg(not(target_os = "android"))]
         if let Some(w) = &self.window {
             w.set_ime_allowed(on);
         }
@@ -1102,6 +1441,22 @@ impl App {
 
     fn on_ime(&mut self, ime: winit::event::Ime) {
         use winit::event::Ime;
+        if self.search.is_none() && self.picker.is_none() && self.hub.typing() {
+            self.caret_t = Instant::now();
+            let (pre, done) = match ime {
+                Ime::Preedit(s, _) => (s, None),
+                Ime::Commit(s) => (String::new(), Some(s)),
+                Ime::Disabled => (String::new(), None),
+                Ime::Enabled => return,
+            };
+            if let Some(i) = self.hub.field() {
+                i.preedit = pre;
+            }
+            if let Some(s) = done {
+                self.hub.type_str(&s);
+            }
+            return;
+        }
         let input = match (self.search.as_mut(), self.picker.as_mut()) {
             (Some(i), _) => i,
             (None, Some(p)) => &mut p.input,
@@ -1136,6 +1491,7 @@ impl App {
 
     fn step(&mut self, d: f32) {
         self.user_touched = true;
+        self.flow_moved = Some(Instant::now());
         let n = self.album_count() as f32;
         if n <= 0.0 {
             return;
@@ -1253,12 +1609,24 @@ impl App {
         self.albums_rev = rev;
         let list = load_library(&self.paths, &self.cfg.sort);
         println!("收藏清單更新：{} 項", list.len());
+        let here = self.current_id();
         self.library = list;
+        self.hub.set_library(&self.library);
         // 清單換了，展開的那張可能已經不在；曲目也可能變了（web 版的 reloadLibrary）
-        self.drill = None;
-        self.drill_loading = None;
         self.track_cache.clear();
+        self.drill_loading = None;
+        if self.drill.as_ref().is_some_and(|d| !self.library.iter().any(|a| a.uri == d.src.uri)) {
+            self.drill = None;
+        }
         self.refilter();
+        // 前面多了、少了幾張也站在原本那張上，自動更新時畫面才不會跳
+        if let Some(i) = here.and_then(|id| (0..self.album_count()).find(|i| self.album_at(*i).is_some_and(|a| a.id == id))) {
+            let d = self.target_centre - self.target_centre.round();
+            let moved = i as f32 - self.target_centre.round();
+            // 正在滑的話照樣滑完，整段一起平移
+            self.target_centre = i as f32 + d;
+            self.centre += moved;
+        }
         // 清單換了，中央那張的索引可能已經超出範圍
         let last = (self.album_count() as f32 - 1.0).max(0.0);
         self.target_centre = self.target_centre.min(last);
@@ -1286,7 +1654,7 @@ impl App {
             // 幽靈專輯比對不到 Spotify 上的項目時，uri 是自己編的 `smtc:album:…`，
             // 送出去只會換到一個 400
             Some(a) if a.uri.starts_with("smtc:") => {
-                self.toast("這張專輯還沒對應到 Spotify 上的項目");
+                self.toast(tr("這張專輯還沒對應到 Spotify 上的項目"));
             }
             Some(a) => {
                 let _ = self.player.tx.send(player::Cmd::PlayAlbum(a.uri, a.name));
@@ -1305,7 +1673,7 @@ impl App {
         if self.drill_loading.is_some() {
             return;
         }
-        self.toast(format!("讀取  {}…", src.name));
+        self.toast(trf("讀取  {0}…", &[&src.name]));
         let _ = self.player.tx.send(player::Cmd::LoadTracks(src.clone()));
         self.drill_loading = Some(src);
     }
@@ -1334,7 +1702,7 @@ impl App {
         }
         self.track_cache.insert(src.uri.clone(), tracks.clone());
         if tracks.is_empty() {
-            self.toast(if src.is_playlist() { "這個播放清單是空的" } else { "這張專輯沒有曲目" });
+            self.toast(if src.is_playlist() { tr("這個播放清單是空的") } else { tr("這張專輯沒有曲目") });
             return;
         }
         let here = self.album_at(self.centre_index()).map(|a| a.uri.clone());
@@ -1352,10 +1720,13 @@ impl App {
         let pair = matches!((from, v), (View::Browse, View::Now) | (View::Now, View::Browse));
         // 封面流上沒東西（搜尋篩到空的）就沒有替身可飛，退回單純淡入淡出
         let shared = pair && self.album_count() > 0;
-        self.trans = Some(Trans { from, to: v, start: Instant::now(), shared, fly: None, now: 0.0, chrome0: self.chrome });
+        self.trans = Some(Trans { from, to: v, start: Instant::now(), shared, fly: None, now: 0.0, chrome0: self.chrome, snap: false });
         self.view = v;
         if v == View::Viz {
             self.viz.enter();
+        }
+        if cfg!(target_os = "android") {
+            self.sync_volume();
         }
     }
 
@@ -1477,6 +1848,7 @@ impl App {
         };
         if let Some((uri, on)) = send {
             let _ = self.player.tx.send(player::Cmd::SetLiked { uri, on });
+            self.track_cache.retain(|k, _| !spotify::is_liked_songs(k));
         }
     }
 
@@ -1504,6 +1876,14 @@ impl App {
                 self.vol_pending = None;
                 self.vol_sent = Instant::now();
             }
+    }
+
+    /// 問一次 Spotify 現在的音量（SMTC 與媒體通知都不給）。距上次夠久才問
+    fn sync_volume(&mut self) {
+        if self.vol_synced.is_none_or(|t| t.elapsed() > Duration::from_secs(15)) {
+            self.vol_synced = Some(Instant::now());
+            let _ = self.player.tx.send(player::Cmd::SyncVolume);
+        }
     }
 
     fn toggle_mute(&mut self) {
@@ -1535,7 +1915,7 @@ impl App {
                         crate::warn!("迷你視窗開不起來：{e:#}");
                         self.cfg.mini_enabled = false;
                         self.save_cfg();
-                        self.toast("迷你視窗開不起來");
+                        self.toast(tr("迷你視窗開不起來"));
                     }
                 }
             }
@@ -1631,7 +2011,7 @@ impl App {
         let lyric = match now.as_ref().filter(|_| has && m.lyrics) {
             Some(n) => {
                 let base = pos;
-                self.player.shared.lyrics.lock().ok().map(|g| match g.as_ref() {
+                self.player.shared.lyrics.lock().ok().map(|g| match g.as_deref() {
                     Some(l) if !l.synced.is_empty() => {
                         let pos = base + lyrics::shift(&self.cfg, Some(l));
                         let i = scene_now::current_line(l, pos).map_or(-1, |i| i as i64);
@@ -1643,9 +2023,9 @@ impl App {
                     other => {
                         let why = match other.map(|l| (l.source.as_str(), l.plain.is_empty())) {
                             Some(("loading", _)) | None => "",
-                            Some(("instrumental", _)) => "♪ 純音樂",
-                            Some((_, false)) => "這首只有純文字歌詞",
-                            _ => "找不到這首的歌詞",
+                            Some(("instrumental", _)) => tr("♪ 純音樂"),
+                            Some((_, false)) => tr("這首只有純文字歌詞"),
+                            _ => tr("找不到這首的歌詞"),
                         };
                         (i64::MIN, why.to_string(), String::new(), None)
                     }
@@ -1691,9 +2071,6 @@ impl App {
         }
     }
 
-    /// 有人要設定視窗：沒開就開，開著就拉到前面
-    /// 依設定（跟隨系統時再讀一次登錄檔）套用外觀，兩個有標題列的視窗也跟著換。
-    /// 迷你視窗沒有標題列，畫面又固定深色，不用動
     /// 這一幀怎麼畫。操作中、視覺效果頁（MilkDrop 有自己的幀率設定，兩個時鐘疊在一起會抖）、
     /// 轉場中照上限；播放中的文字 PV 也是（含退回一般歌詞頁的那一段）。其他頁閒置降到 `IDLE_FPS`，
     /// 沒在播又沒人動就照 `CALM` 一段段往下，最後停畫。縮小了直接停
@@ -1703,15 +2080,49 @@ impl App {
         }
         let active = (self.focused || (self.prefs_focused && self.prefs.is_some()))
             && self.last_input.elapsed() < IDLE_AFTER;
-        if active || self.view == View::Viz || self.trans.is_some() {
+        if active || self.view == View::Viz || self.trans.is_some() || self.folding() {
             return Pace::Full;
         }
         let quiet = self.last_input.elapsed().min(self.stir.elapsed());
         if quiet < IDLE_AFTER {
             let pv = self.view == View::Now && (self.pv_want || self.pv_mix.value() > 0.0);
-            return if pv { Pace::Full } else { Pace::Slow(IDLE_FPS) };
+            return if pv || self.gliding() { Pace::Full } else { Pace::Slow(IDLE_FPS) };
         }
         CALM.iter().find(|(t, _)| quiet < *t).map_or(Pace::Park, |&(_, fps)| Pace::Slow(fps))
+    }
+
+    /// 一般歌詞頁的左欄現在是不是收起來了（看不到的鍵不給點，跟文字 PV 同一個門檻）
+    fn folded(&self) -> bool {
+        self.view == View::Now && self.fold_t.value() * (1.0 - self.chrome) >= 0.7
+    }
+
+    /// 左欄正在收或放：剛好發生在閒置降幀之後，這一小段照上限畫才順
+    fn folding(&self) -> bool {
+        self.view == View::Now
+            && !self.pv_want
+            && (self.fold_t.moving() || (self.fold_t.value() > 0.0 && self.chrome_t > 0.0 && self.chrome_t < 1.0))
+    }
+
+    /// 畫面上有大塊東西正在滑：歌詞換句、換歌時封面流滑過去、幽靈封面進退場、選單長出來。
+    /// 這幾種多半發生在沒人碰的時候，照閒置的 60 幀畫會看得出一格一格；每次不到一秒，滑完就降回去
+    fn gliding(&self) -> bool {
+        self.devices_t.moving()
+            || self.hub_t.moving()
+            || self.side_t.moving()
+            || match self.view {
+                View::Now => self.lyric_scroll.moving(),
+                View::Browse => {
+                    self.centre != self.target_centre
+                        || (self.ghost.is_some() && (self.ghost_removing || self.ghost_anim < 1.0))
+                        || self.swap.is_some()
+                }
+                _ => false,
+            }
+    }
+
+    /// 游標藏著：它停在哪不代表使用者在指那裡。手指沒有這回事
+    fn pointer_off(&self) -> bool {
+        self.cursor_hidden && !cfg!(target_os = "android")
     }
 
     /// 這一幀跟上一幀至少隔多久（秒），不用等就是 `None`
@@ -1740,6 +2151,51 @@ impl App {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         }
+    }
+
+    /// 睡到這一幀該開始的時刻。
+    ///
+    /// 交換鏈是 Mailbox 的話沒有人擋，節拍全由這裡決定：先睡到倒數半格，再等那台螢幕真的垂直同步，
+    /// 每一幀才會剛好停滿整數格。交換鏈是 FIFO 而且沒有限幀時不用睡，它自己會擋
+    fn wait_frame(&mut self, pace: Pace) {
+        let gap = self.frame_gap(pace);
+        let slot = Duration::from_secs_f32(1.0 / self.refresh.map_or(60.0, |(hz, _)| hz));
+        // `--fps` 是量測用的，照原本的不對齊
+        let own = self.fps_cap <= 0.0
+            && self.r.as_ref().is_some_and(|r| r.surf_config.present_mode == wgpu::PresentMode::Mailbox);
+        let step = match gap {
+            Some(g) => Duration::from_secs_f32(g),
+            None if own => slot,
+            None => {
+                self.due = None;
+                return;
+            }
+        };
+        let now = Instant::now();
+        let due = next_due(self.due, self.last, step, now);
+        let nap = if own { due.checked_sub(slot / 2).unwrap_or(due) } else { due };
+        let left = nap.saturating_duration_since(now);
+        let mut woke = false;
+        if !left.is_zero() {
+            // 閒置降幀時有輸入就提早醒；使用者設的更新率上限照睡滿
+            if matches!(pace, Pace::Slow(_)) {
+                woke = nap_until_input(left);
+            } else {
+                std::thread::sleep(left);
+            }
+        }
+        // 已經過了預定時刻（這台畫一幀要超過一格）就直接畫，再等一次同步的話幀率會砍半
+        if own && !woke && Instant::now() < due {
+            if let Some(w) = self.window.clone()
+                && self.vsync.wait(&w, slot)
+            {
+                self.due = Some(Instant::now());
+                return;
+            }
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        }
+        // 被輸入提早叫醒的話節拍從現在重新起算
+        self.due = Some(due.min(Instant::now()));
     }
 
     fn hidden(&self) -> bool {
@@ -1771,7 +2227,7 @@ impl App {
                 _ => taskbar::Show::Off,
             };
             let (artist, name) = n.map_or(("", ""), |n| (n.artist.as_str(), n.title.as_str()));
-            (show, self.taskbar.title(self.cfg.taskbar_title, zh::enabled(), artist, name))
+            (show, self.taskbar.title(self.cfg.taskbar_title, zh::mode(), artist, name))
         };
         self.taskbar.update(w, show);
         if let Some(t) = title {
@@ -1815,7 +2271,7 @@ impl App {
             playing: n.playing,
             pos_ms: n.progress_ms + if n.playing { n.at.elapsed().as_millis() as i64 } else { 0 },
             len_ms: n.duration_ms,
-            zh: zh::enabled(),
+            zh: zh::mode(),
         }));
     }
 
@@ -1842,6 +2298,8 @@ impl App {
         }
     }
 
+    /// 依設定（跟隨系統時再讀一次登錄檔）套用外觀，兩個有標題列的視窗也跟著換。
+    /// 迷你視窗沒有標題列，畫面又固定深色，不用動
     fn sync_appearance(&mut self) {
         let a = theme::Appearance::parse(&self.cfg.appearance);
         let m = a.resolve();
@@ -1890,6 +2348,7 @@ impl App {
         }
     }
 
+    /// 有人要設定視窗：沒開就開，開著就拉到前面
     fn sync_prefs(&mut self, el: &ActiveEventLoop) {
         if !std::mem::take(&mut self.prefs_want) {
             return;
@@ -1899,6 +2358,14 @@ impl App {
             return;
         }
         let Some(r) = self.r.as_ref() else { return };
+        #[cfg(target_os = "android")]
+        {
+            let _ = (el, r);
+            if let Some(w) = self.window.clone() {
+                self.prefs = Some(prefs::Prefs::embedded(w));
+            }
+            return;
+        }
         match prefs::Prefs::open(el, &r.gpu, &r.instance, &r.adapter, self.window.as_deref(), window_icon()) {
             Ok(p) => {
                 p.window.set_theme(theme::Appearance::parse(&self.cfg.appearance).title_bar());
@@ -1906,7 +2373,7 @@ impl App {
             }
             Err(e) => {
                 crate::warn!("設定視窗開不起來：{e:#}");
-                self.toast("設定視窗開不起來");
+                self.toast(tr("設定視窗開不起來"));
             }
         }
     }
@@ -1925,34 +2392,34 @@ impl App {
         let msg = sh.login_msg.lock().map(|m| m.clone()).unwrap_or_default();
         // 按鈕的動作跟 set_item 的 SpotifyStatus 一致：沒 client_id 開精靈、缺權限重新授權、登入中照樣可以再按
         let (hint, btn) = if !self.cfg.client_id_looks_valid() {
-            ("還沒設定 client_id".to_string(), prefs::Btn::new("設定精靈…", Kind::Primary))
+            (tr("還沒設定 client_id").to_string(), prefs::Btn::new(tr("設定精靈…"), Kind::Primary))
         } else if authed && reauth {
-            ("需要重新授權".to_string(), prefs::Btn::new("重新授權", Kind::Primary))
+            (tr("需要重新授權").to_string(), prefs::Btn::new(tr("重新授權"), Kind::Primary))
         } else if authed {
-            ("已登入".to_string(), prefs::Btn::new("登出", Kind::Normal))
+            (tr("已登入").to_string(), prefs::Btn::new(tr("登出"), Kind::Normal))
         } else {
-            ("還沒登入".to_string(), prefs::Btn::new("登入", Kind::Primary))
+            (tr("還沒登入").to_string(), prefs::Btn::new(tr("登入"), Kind::Primary))
         };
         let hint = if msg.is_empty() { hint } else { msg };
         let v = config::VERSION;
         let (uhint, ubtn) = match self.updater.stage() {
-            update::Stage::Idle => (format!("VitroDeck {v}"), prefs::Btn::new("檢查更新", Kind::Normal)),
-            update::Stage::Latest => (self.updater.label(), prefs::Btn::new("檢查更新", Kind::Normal)),
-            update::Stage::Failed(_) => (self.updater.label(), prefs::Btn::new("再試一次", Kind::Normal)),
+            update::Stage::Idle => (format!("VitroDeck {v}"), prefs::Btn::new(tr("檢查更新"), Kind::Normal)),
+            update::Stage::Latest => (self.updater.label(), prefs::Btn::new(tr("檢查更新"), Kind::Normal)),
+            update::Stage::Failed(_) => (self.updater.label(), prefs::Btn::new(tr("再試一次"), Kind::Normal)),
             update::Stage::Available { version, installable: true } => {
-                (format!("有新版 {version}，目前是 {v}"), prefs::Btn::new("更新", Kind::Primary))
+                (trf("有新版 {0}，目前是 {1}", &[&version, &v]), prefs::Btn::new(tr("更新"), Kind::Primary))
             }
             update::Stage::Available { version, .. } => {
-                (format!("有新版 {version}，目前是 {v}"), prefs::Btn::new("開下載頁", Kind::Primary))
+                (trf("有新版 {0}，目前是 {1}", &[&version, &v]), prefs::Btn::new(tr("開下載頁"), Kind::Primary))
             }
-            update::Stage::Checking => (self.updater.label(), prefs::Btn::off("檢查更新")),
-            update::Stage::Downloading { .. } | update::Stage::Ready => (self.updater.label(), prefs::Btn::off("更新")),
+            update::Stage::Checking => (self.updater.label(), prefs::Btn::off(tr("檢查更新"))),
+            update::Stage::Downloading { .. } | update::Stage::Ready => (self.updater.label(), prefs::Btn::off(tr("更新"))),
         };
         // 全螢幕在小螢幕上放不下時，介面倍率實際上被降低了：說明那行寫出來
         let zoom_note = self.window.as_deref().map_or(String::new(), |w| {
             let real = main_scale(w) / w.scale_factor() as f32;
             if real + 0.004 < gfx::ui_zoom() {
-                format!("螢幕放不下，目前實際 {:.0}%", real * 100.0)
+                trf("螢幕放不下，目前實際 {0}%", &[&format!("{:.0}", real * 100.0)])
             } else {
                 String::new()
             }
@@ -1981,6 +2448,12 @@ impl App {
             crate::warn!("設定視窗畫不出來：{e:#}");
         }
         r.text.end_frame();
+        if p.is_embedded() {
+            self.stir = Instant::now();
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+        }
     }
 
     fn prefs_event(&mut self, el: &ActiveEventLoop, ev: &WindowEvent) {
@@ -2008,15 +2481,18 @@ impl App {
             Some(prefs::Action::VerifyYes(it)) => self.set_item(it, settings::Edit::Press),
             // 更新內容彈窗開在主視窗上：先把主視窗叫到前面。已經看過的版本也能再叫出來
             Some(prefs::Action::Notes) => {
-                self.bring_front(el);
+                self.uncover_main(el);
                 self.notes_open = true;
             }
             // 裝置選單、關於、設定精靈是主視窗上的面板：先把主視窗叫到前面，不然開在看不到的地方
             Some(prefs::Action::Edit(it, e))
                 if matches!(it, settings::Item::Device | settings::Item::About)
-                    || (it == settings::Item::SpotifyStatus && !self.cfg.client_id_looks_valid()) =>
+                    || (it == settings::Item::SpotifyStatus && !self.cfg.client_id_looks_valid())
+                    || (it == settings::Item::BuiltinPlayer
+                        && !self.cfg.builtin_player
+                        && !soloist::configured(&self.cfg, &self.paths, &self.player.shared)) =>
             {
-                self.bring_front(el);
+                self.uncover_main(el);
                 self.set_item(it, e);
             }
             Some(prefs::Action::Edit(it, e)) => self.set_item(it, e),
@@ -2024,7 +2500,7 @@ impl App {
             Some(prefs::Action::Font(slot, key)) => {
                 match slot {
                     prefs::FontSlot::Cjk => {
-                        self.cfg.font_cjk = if key == text::DEFAULT_FONT { String::new() } else { key }
+                        self.cfg.font_cjk = if key == text::default_font() { String::new() } else { key }
                     }
                     prefs::FontSlot::Latin => self.cfg.font_latin = key,
                 }
@@ -2033,6 +2509,16 @@ impl App {
             }
             Some(prefs::Action::DragEnd(settings::Item::UiScale)) => self.sync_zoom(),
             Some(prefs::Action::DragEnd(_)) | None => {}
+        }
+    }
+
+    /// 從設定開主視窗上的面板之前，讓主視窗看得到：電腦版把它叫到前面；
+    /// Android 的設定蓋滿整個畫面，要收掉
+    fn uncover_main(&mut self, el: &ActiveEventLoop) {
+        if self.prefs.as_ref().is_some_and(|p| p.is_embedded()) {
+            self.prefs = None;
+        } else {
+            self.bring_front(el);
         }
     }
 
@@ -2058,13 +2544,13 @@ impl App {
                     use std::sync::atomic::Ordering::Relaxed;
                     let open = mini::OPEN.load(Relaxed);
                     vec![
-                        Some(("開啟 VitroDeck".to_string(), None, tray::Cmd::Open)),
+                        Some((tr("開啟 VitroDeck").to_string(), None, tray::Cmd::Open)),
                         None,
-                        Some(("迷你視窗".to_string(), Some(open), tray::Cmd::Mini)),
-                        Some(("鎖定迷你視窗".to_string(), Some(open && mini::LOCKED.load(Relaxed)), tray::Cmd::MiniLock)),
-                        Some(("叫回迷你視窗".to_string(), None, tray::Cmd::MiniRecall)),
+                        Some((tr("迷你視窗").to_string(), Some(open), tray::Cmd::Mini)),
+                        Some((tr("鎖定迷你視窗").to_string(), Some(open && mini::LOCKED.load(Relaxed)), tray::Cmd::MiniLock)),
+                        Some((tr("叫回迷你視窗").to_string(), None, tray::Cmd::MiniRecall)),
                         None,
-                        Some(("結束".to_string(), None, tray::Cmd::Quit)),
+                        Some((tr("結束").to_string(), None, tray::Cmd::Quit)),
                     ]
                 },
             );
@@ -2173,7 +2659,7 @@ impl App {
     /// 點到第 `i` 句：跳到它開始唱的地方，畫面捲回去跟著唱
     fn jump_to_line(&mut self, i: usize) {
         let Some(ms) = self.player.shared.lyrics.lock().ok().and_then(|g| {
-            let l = g.as_ref()?;
+            let l = g.as_deref()?;
             // 比對歌詞用的是「播放位置＋補償」，所以要扣回去。多給 30 ms：
             // 剛好落在句首的話，回報的位置稍微少一點就會算成上一句，亮的那句會先退一格再跳回來
             Some(l.synced.get(i)?.t - lyrics::shift(&self.cfg, Some(l)) + 30)
@@ -2231,6 +2717,11 @@ impl App {
     /// 每幀往目標值收斂。指數衰減而不是線性 —— 停下來時才不會有突兀的煞車。
     fn animate(&mut self, dt: f32) {
         self.sync_library();
+        self.pump_hub(dt);
+        if self.licenses.as_mut().is_some_and(|l| l.tick(dt)) {
+            // 還在甩就不算閒置，不然捲到一半會降幀
+            self.last_input = Instant::now();
+        }
         self.animate_ghost(dt);
         self.animate_swap();
         if let Some(tr) = self.trans.as_mut() {
@@ -2262,7 +2753,13 @@ impl App {
             || self.devices_open
             || self.setup.is_some()
             || self.picker.is_some()
+            || self.hub.open
+            // 按著進度條、音量不動的時候也不收
+            || self.seek_drag.is_some()
+            || self.vol_drag
             || self.last_mouse.elapsed() < IDLE_HIDE
+            // 從封面流飛回歌詞頁的途中：這時就收的話左欄跟著收，唱片換到右邊，替身的落點會半路換邊
+            || (self.cfg.lyrics_disc && self.trans.as_ref().is_some_and(|t| t.shared && t.to == View::Now))
         {
             1.0f32
         } else {
@@ -2271,7 +2768,9 @@ impl App {
         // **只有視覺效果頁是神燈**，歌詞頁就是整條往下收。
         // 兩者的時間長度差很多（1.25s vs 0.34s），曲線也不一樣。
         let genie = self.view == View::Viz;
-        let dur = if !genie {
+        let dur = if self.view == View::Now && !self.pv_want && self.fold_t.target() > 0.0 {
+            theme::dur::LEFT_FOLD
+        } else if !genie {
             BAR_SLIDE_S
         } else if want > self.chrome_t {
             SHOW_S
@@ -2297,8 +2796,12 @@ impl App {
         } else {
             self.chrome_t.powf(2.2)
         };
-        // 文字 PV 整個漫進來、控制列也完全收起來了（滑鼠停了 `IDLE_HIDE`，沒開面板），PV 佔滿畫面：游標也藏起來
-        let hide = self.view == View::Now && self.trans.is_none() && self.pv_mix.value() >= 0.999 && self.chrome_t <= 0.0;
+        // 文字 PV 整個漫進來（或一般歌詞頁的左欄收掉了）、控制列也完全收起來了（滑鼠停了 `IDLE_HIDE`，沒開面板）：
+        // 游標也藏起來
+        let hide = self.view == View::Now
+            && self.trans.is_none()
+            && self.pv_mix.value().max(self.fold_t.value()) >= 0.999
+            && self.chrome_t <= 0.0;
         if hide != self.cursor_hidden
             && let Some(win) = &self.window
         {
@@ -2335,6 +2838,7 @@ impl App {
     fn close_about(&mut self) {
         self.about_open = false;
         self.about_confirm = false;
+        self.licenses = None;
     }
 
     fn open_devices(&mut self) {
@@ -2369,7 +2873,7 @@ impl App {
                 self.devices_open = false;
             }
             // 私人工作階段、受限裝置沒有 id，Web API 轉不過去
-            None => self.toast("這個裝置不能從這裡切換"),
+            None => self.toast(tr("這個裝置不能從這裡切換")),
         }
     }
 
@@ -2418,12 +2922,13 @@ impl App {
         let ctrl = self.mods.control_key();
         match key {
             Key::Named(NamedKey::Escape) => {
-                self.setup = None;
+                self.close_setup();
                 return;
             }
             // 存檔失敗會寫 st.err；不能掉到下面被清掉，按 Enter 才看得到錯誤
             Key::Named(NamedKey::Enter) => {
-                self.act(ui::Hit::SetupSave);
+                let save = if st.solo { ui::Hit::SetupCopy } else { ui::Hit::SetupSave };
+                self.act(save);
                 self.caret_t = Instant::now();
                 return;
             }
@@ -2456,11 +2961,63 @@ impl App {
         } else if let Some(p) = self.picker.as_mut() {
             p.input.push_str(&t);
             self.picker_edited();
+        } else if self.hub.typing() {
+            self.hub.type_str(&t);
         } else {
             return false;
         }
         self.caret_t = Instant::now();
         true
+    }
+
+    /// 打開內建播放的設定精靈
+    fn open_solo_setup(&mut self) {
+        {
+            let mut v = sync::lock(&self.player.shared.solo);
+            v.wizard = true;
+            v.err.clear();
+        }
+        self.settings_open = false;
+        self.setup = Some(scene_setup::Setup { solo: true, ..Default::default() });
+    }
+
+    /// 關掉設定精靈。內建播放還沒設好就把開關關回去，不留一個開著但不能用的
+    fn close_setup(&mut self) {
+        if !self.setup.take().is_some_and(|s| s.solo) {
+            return;
+        }
+        let ready = {
+            let mut v = sync::lock(&self.player.shared.solo);
+            v.wizard = false;
+            v.stage == player::SoloStage::Ready
+        };
+        if !ready && self.cfg.builtin_player {
+            self.cfg.builtin_player = false;
+            self.save_cfg();
+            let _ = self.player.tx.send(player::Cmd::Builtin(false));
+            if let Some(p) = self.prefs.as_mut() {
+                p.dirty = true;
+            }
+        }
+    }
+
+    /// 內建播放精靈的第二顆鈕：還沒貼東西時開金鑰頁，貼了就存
+    fn solo_key(&mut self) {
+        let Some(st) = self.setup.as_mut() else { return };
+        st.err.clear();
+        if st.input.text.trim().is_empty() {
+            if let Err(e) = oauth::open_in_browser(soloist::KEY_URL) {
+                self.toast(trf("開不了瀏覽器：{0}", &[&e]));
+            }
+        } else if !sync::lock(&self.player.shared.solo).exe {
+            st.err = tr("先下載 Soloist").into();
+        } else if let Some(key) = soloist::valid_key(&st.input.text) {
+            st.input.text.clear();
+            sync::lock(&self.player.shared.solo).err.clear();
+            let _ = self.player.tx.send(player::Cmd::SoloKey(player::Secret(key)));
+        } else {
+            st.err = tr("金鑰是一整串英數字，中間沒有空白").into();
+        }
     }
 
     /// 精靈的「儲存」。格式不對就把原因寫在框下面，對了就存檔、交給 poller、直接開始登入。
@@ -2474,9 +3031,94 @@ impl App {
                 let _ = self.player.tx.send(player::Cmd::SetClientId(id));
                 let _ = self.player.tx.send(player::Cmd::Login);
                 self.setup = None;
-                self.toast("Client ID 已儲存，接著在瀏覽器裡授權");
+                self.toast(tr("Client ID 已儲存，接著在瀏覽器裡授權"));
             }
         }
+    }
+
+    /// Android 的返回：設定畫面開著就交給它；有面板、篩選或不在封面流就跟 Esc 一樣退一步；
+    /// 什麼都沒有才退到背景
+    #[cfg(target_os = "android")]
+    fn back(&mut self, el: &ActiveEventLoop) {
+        self.last_input = Instant::now();
+        if let Some(p) = self.prefs.as_mut() {
+            let screens = 1;
+            if p.back(&self.cfg, screens) == Some(prefs::Action::Close) {
+                self.prefs = None;
+            }
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+            return;
+        }
+        let open = self.notes_open
+            || self.setup.is_some()
+            || self.search.is_some()
+            || self.picker.is_some()
+            || self.devices_open
+            || self.settings_open
+            || self.about_open
+            || self.help_open
+            || self.view != View::Browse
+            || self.filtered.is_some()
+            || self.drill.is_some();
+        if open {
+            self.on_key(el, &Key::Named(NamedKey::Escape));
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+        } else {
+            droid::to_back();
+        }
+    }
+
+    /// Android 輸入框的字。搜尋邊打邊篩；確定＝留著結果（Enter 會順便播，手機上改成自己點），
+    /// 取消＝回到開框前那張（Esc）。精靈的 Client ID 確定就是「儲存」
+    #[cfg(target_os = "android")]
+    fn droid_text(&mut self, kind: i32, text: String, state: droid::TextState) {
+        use droid::TextState as S;
+        self.last_input = Instant::now();
+        let text = text.replace(['\r', '\n'], " ");
+        match kind {
+            TEXT_SEARCH if self.search.is_some() => {
+                let changed = self.search.as_ref().is_some_and(|i| i.text != text);
+                if changed {
+                    if let Some(i) = self.search.as_mut() {
+                        i.text.clear();
+                        i.push_str(&text);
+                    }
+                    self.search_changed();
+                }
+                match state {
+                    S::Done => self.close_search(true),
+                    S::Cancel => self.close_search(false),
+                    S::Typing => {}
+                }
+            }
+            TEXT_CLIENT_ID if self.setup.is_some() => {
+                if let Some(st) = self.setup.as_mut() {
+                    if st.input.text != text {
+                        st.err.clear();
+                    }
+                    st.input.text.clear();
+                    st.input.push_str(&text);
+                }
+                if state == S::Done {
+                    self.setup_save();
+                }
+            }
+            _ => {}
+        }
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    /// 這首歌的歌詞翻譯開關（鍵盤的 T、Android 歌詞頁的翻譯鈕）
+    fn toggle_trans(&mut self) {
+        self.cfg.lyrics_trans = !self.cfg.lyrics_trans;
+        self.save_cfg();
+        self.toast(if self.cfg.lyrics_trans { tr("歌詞翻譯：開") } else { tr("歌詞翻譯：關") });
     }
 
     fn on_key(&mut self, el: &ActiveEventLoop, key: &Key) {
@@ -2489,6 +3131,12 @@ impl App {
         }
         if self.setup.is_some() {
             self.on_key_setup(key);
+            return;
+        }
+        let find = self.mods.control_key()
+            && matches!(key, Key::Character(c) if c.as_str().eq_ignore_ascii_case("f"));
+        if find && hub::on() {
+            self.open_hub(Some(hub::Tab::Search));
             return;
         }
         let paste = self.mods.control_key()
@@ -2512,6 +3160,12 @@ impl App {
         if self.settings_open && self.on_key_settings(key) {
             return;
         }
+        if self.licenses.is_some() {
+            if matches!(key, Key::Named(NamedKey::Escape)) {
+                self.licenses = None;
+            }
+            return;
+        }
         if self.about_open {
             if matches!(key, Key::Named(NamedKey::Escape))
                 || matches!(key, Key::Character(c) if c.as_str().eq_ignore_ascii_case("i"))
@@ -2528,6 +3182,15 @@ impl App {
             {
                 return;
             }
+        }
+        if self.side_shown() && !self.hub.open && matches!(key, Key::Named(NamedKey::Escape)) {
+            self.hub.close_side();
+            return;
+        }
+        if self.hub.open {
+            self.caret_t = Instant::now();
+            self.hub.key(key, self.mods.control_key(), self.mods.alt_key());
+            return;
         }
         let browse = self.view == View::Browse;
         match key {
@@ -2591,16 +3254,16 @@ impl App {
             // 視覺效果頁的 p 是鎖定，不是上一首 —— 跟 web 版一樣
             Key::Character(c) if c.as_str() == "p" && self.view == View::Viz => {
                 self.viz.locked = !self.viz.locked;
-                self.toast(if self.viz.locked { "已鎖定這個 preset" } else { "解除鎖定" });
+                self.toast(if self.viz.locked { tr("已鎖定這個 preset") } else { tr("解除鎖定") });
             }
             // 三段循環：視窗 → 這個螢幕 → 跨所有螢幕 → 視窗。設定可以拿掉後兩段其中之一
             Key::Named(NamedKey::F11) => {
                 let next = self.screen_mode.next_in(&self.cfg.f11_modes);
                 self.set_screen_mode(next);
                 self.toast(match next {
-                    ScreenMode::Windowed => "視窗",
-                    ScreenMode::One => "全螢幕",
-                    ScreenMode::Span => "跨所有螢幕",
+                    ScreenMode::Windowed => tr("視窗"),
+                    ScreenMode::One => tr("全螢幕"),
+                    ScreenMode::Span => tr("跨所有螢幕"),
                 });
             }
             // 上下鍵在每一頁都是上一首／下一首（視覺效果頁也是，換 preset 用左右），
@@ -2631,7 +3294,7 @@ impl App {
             Key::Character(c) if c.as_str().eq_ignore_ascii_case("f") && self.view == View::Viz => {
                 self.change_item(settings::Item::VizFps, 1);
                 let v = settings::Item::VizFps.value(&self.cfg, false, "", "", "");
-                self.toast(format!("影格上限：{v}"));
+                self.toast(trf("影格上限：{0}", &[&v]));
             }
             // 以下這幾個鍵是照 web 版的對應表來的，讓兩邊的手感一致。
             Key::Character(c) if c.as_str().eq_ignore_ascii_case("d") => self.open_devices(),
@@ -2650,13 +3313,13 @@ impl App {
                 if let Some(i) = i {
                     self.change_setting(i, 0);
                     let v = settings::Item::Sort.value(&self.cfg, false, "", "", "");
-                    self.toast(format!("排序：{v}"));
+                    self.toast(trf("排序：{0}", &[&v]));
                 }
             }
             // 封面流的字母鍵是跳字母，V 只在歌詞頁有作用（Python 版也是）
             Key::Character(c) if c.as_str().eq_ignore_ascii_case("v") && self.view == View::Now => {
                 self.change_item(settings::Item::Vinyl, 1);
-                self.toast(if self.cfg.vinyl { "唱片模式：開" } else { "唱片模式：關" });
+                self.toast(if self.cfg.vinyl { tr("唱片模式：開") } else { tr("唱片模式：關") });
             }
             // 文字 PV（實驗中）。封面流的字母鍵是跳字母，P 只在歌詞頁有作用（視覺效果頁的 p 是 preset 選單）
             Key::Character(c) if c.as_str().eq_ignore_ascii_case("p") && self.view == View::Now => {
@@ -2664,9 +3327,9 @@ impl App {
                 self.set_item(settings::Item::LyricsPv, settings::Edit::Press);
                 let words = self.player.shared.lyrics.lock().ok().is_some_and(|g| g.as_ref().is_some_and(|l| l.has_words()));
                 self.toast(match (self.cfg.lyrics_pv, words) {
-                    (true, true) => "文字 PV（實驗中）：開",
-                    (true, false) => "文字 PV（實驗中）：開，這首沒有逐字歌詞，先維持一般歌詞頁",
-                    (false, _) => "文字 PV（實驗中）：關",
+                    (true, true) => tr("文字 PV（實驗中）：開"),
+                    (true, false) => tr("文字 PV（實驗中）：開，這首沒有逐字歌詞，先維持一般歌詞頁"),
+                    (false, _) => tr("文字 PV（實驗中）：關"),
                 });
             }
             // 文字 PV 的風格：自動 → 霓虹 → 紙本 → 衝擊 → 故障 → 浮遊 → 自動
@@ -2674,24 +3337,20 @@ impl App {
                 // 跟設定視窗「PV」分頁的風格走同一條路（現在會存檔）
                 self.set_item(settings::Item::LyricsPvLook, settings::Edit::Cycle(1));
                 self.toast(match pv::style::Look::parse(&self.cfg.lyrics_pv_look) {
-                    Some(l) => format!("PV 風格：{}", l.name()),
-                    None => "PV 風格：自動（照段落換）".to_string(),
+                    Some(l) => trf("PV 風格：{0}", &[&l.name()]),
+                    None => tr("PV 風格：自動（照段落換）").to_string(),
                 });
             }
             // 封面流的字母鍵是跳字母，T 只在歌詞頁有作用
-            Key::Character(c) if c.as_str().eq_ignore_ascii_case("t") && self.view == View::Now => {
-                self.cfg.lyrics_trans = !self.cfg.lyrics_trans;
-                self.save_cfg();
-                self.toast(if self.cfg.lyrics_trans { "歌詞翻譯：開" } else { "歌詞翻譯：關" });
-            }
+            Key::Character(c) if c.as_str().eq_ignore_ascii_case("t") && self.view == View::Now => self.toggle_trans(),
             Key::Character(c) if c.as_str() == "k" => {
                 self.cfg.ktv = !self.cfg.ktv;
                 self.save_cfg();
-                self.toast(if self.cfg.ktv { "KTV 提詞：開" } else { "KTV 提詞：關" });
+                self.toast(if self.cfg.ktv { tr("KTV 提詞：開") } else { tr("KTV 提詞：關") });
             }
             Key::Character(c) if c.as_str() == "r" => {
                 let _ = self.player.tx.send(player::Cmd::RefreshAlbums);
-                self.toast("重抓收藏清單中…");
+                self.toast(tr("重抓收藏清單中…"));
             }
             Key::Character(c) if c.as_str() == "x" => self.act(ui::Hit::Shuffle),
             Key::Character(c) if c.as_str() == "e" => self.act(ui::Hit::Repeat),
@@ -2739,6 +3398,9 @@ impl App {
         if self.about_open {
             panels.push(ui::about(fw, fh).panel);
         }
+        if self.licenses.is_some() {
+            panels.push(scene_licenses::layout(fw, fh).panel);
+        }
         if self.notes_open {
             panels.push(scene_notes::layout(fw, fh).panel);
         }
@@ -2750,6 +3412,9 @@ impl App {
         }
         if self.picker.is_some() {
             panels.push(ui::picker(fw, fh).panel);
+        }
+        if self.hub.open {
+            panels.push(scene_hub::panel(fw, fh, text::pref_scale(), self.view == View::Browse, if self.side_shown() { 1.0 } else { 0.0 }));
         }
         panels.iter().any(|p| p.overlaps(&bar))
     }
@@ -2766,7 +3431,12 @@ impl App {
             return ui::hit_picker(&ui::picker(fw, fh), p.top, p.rows.len(), mx, my);
         }
         if self.setup.is_some() {
-            return ui::hit_setup(&ui::setup(fw, fh), mx, my);
+            // 內建播放的第三步只有狀態，那裡沒有鈕
+            let solo = self.setup.as_ref().is_some_and(|s| s.solo);
+            return ui::hit_setup(&ui::setup(fw, fh), mx, my).filter(|h| !(solo && *h == ui::Hit::SetupSave));
+        }
+        if self.licenses.is_some() {
+            return scene_licenses::hit(&scene_licenses::layout(fw, fh), mx, my);
         }
         if self.about_open {
             return ui::hit_about(&ui::about(fw, fh), mx, my);
@@ -2783,6 +3453,25 @@ impl App {
         if self.help_open {
             return None;
         }
+        if self.hub.open {
+            if let Some(h) = self.hub.hit(mx, my) {
+                return h.map(ui::Hit::Hub);
+            }
+            if self.side_shown() && let Some(h) = self.hub.side_hit(mx, my) {
+                return h.map(ui::Hit::Side);
+            }
+            // 面板停在控制列上方，邊看邊控制播放；點其他地方是關掉
+            if self.view == View::Browse {
+                let l = ui::flow(fw, fh, self.cfg.cover_scale);
+                if l.bar.contains(mx, my) {
+                    return ui::hit_flow(&l, 0, 0.0, mx, my);
+                }
+            }
+            return Some(ui::Hit::Hub(hub::H::Close));
+        }
+        if self.side_shown() && let Some(h) = self.hub.side_hit(mx, my) {
+            return h.map(ui::Hit::Side);
+        }
         match self.view {
             View::Browse => {
                 if self.drill.is_some() && ui::drill_back(self.back_w).contains(mx, my) {
@@ -2792,13 +3481,20 @@ impl App {
             }
             View::Now => {
                 let ly = self.player.shared.lyrics.lock().ok().and_then(|g| g.clone());
-                let empty = scene_now::shows_lrclib(ly.as_ref());
+                let empty = scene_now::shows_lrclib(ly.as_deref());
                 // 文字 PV：左欄淡掉的時候不給點（看不到的鍵按到很怪），也沒有可以點的歌詞
+                let names = &self.lyric_hits;
+                let name = [(names.artist, ui::Hit::NowArtist), (names.album, ui::Hit::NowAlbum)]
+                    .into_iter()
+                    .find(|(r, _)| r.contains(mx, my))
+                    .map(|(_, h)| h);
                 if self.pv_want {
-                    return (self.chrome > 0.3).then(|| ui::hit_now(&ui::now(fw, fh), self.chrome, empty, mx, my)).flatten();
+                    return (self.chrome > 0.3).then(|| ui::hit_now(&ui::now(fw, fh), self.chrome, empty, mx, my).or(name)).flatten();
                 }
-                ui::hit_now(&ui::now(fw, fh), self.chrome, empty, mx, my)
-                    .or_else(|| self.lyric_hits.at(mx, my).map(ui::Hit::Lyric))
+                // 左欄自動收起來的時候也一樣，但歌詞照樣點得到（游標藏著時不算，那不是在指東西）
+                let panel = if self.folded() { None } else { ui::hit_now(&ui::now(fw, fh), self.chrome, empty, mx, my) };
+                let name = if self.folded() { None } else { name };
+                panel.or(name).or_else(|| self.lyric_hits.at(mx, my).filter(|_| !self.pointer_off()).map(ui::Hit::Lyric))
             }
             View::Viz => ui::hit_viz(&ui::viz(fw, fh), self.chrome, mx, my),
         }
@@ -2810,6 +3506,7 @@ impl App {
         match hit {
             Hit::Cover(i) => {
                 self.user_touched = true;
+                self.flow_moved = Some(Instant::now());
                 self.target_centre = i as f32;
             }
             Hit::PlayCurrent => self.play_current(),
@@ -2835,7 +3532,27 @@ impl App {
             // 視覺效果頁沒有可以拖的那條，照舊點了就跳
             Hit::Seek(t) if self.progress_rect().is_some() => self.seek_drag = Some(t),
             Hit::Seek(t) => self.seek_to(t),
-            Hit::OpenLyrics => self.open_lyrics(),
+            Hit::OpenLyrics => {
+                if self.hub.open {
+                    self.hub.close();
+                }
+                self.open_lyrics();
+            }
+            Hit::Hub(h) => {
+                self.caret_t = Instant::now();
+                self.hub.act(h);
+                // 組到一半的字也不要了
+                if h == hub::H::Clear {
+                    self.set_ime(false);
+                    self.set_ime(true);
+                }
+                // 拖曳從按下的地方開始算
+                self.drag_hub();
+            }
+            Hit::Side(h) => self.hub.act_side(h),
+            Hit::Queue => self.toggle_side(),
+            Hit::NowArtist => self.open_now_page(true),
+            Hit::NowAlbum => self.open_now_page(false),
             Hit::PresetPrev => self.viz.step(-1),
             Hit::PresetNext => self.viz.step(1),
             Hit::Favourite => {
@@ -2844,19 +3561,19 @@ impl App {
                 self.save_cfg();
                 let name = self.viz.current_name().to_string();
                 let on = self.viz.favourites.contains(&name);
-                self.toast(if on { "加入我的最愛" } else { "移出我的最愛" });
+                self.toast(if on { tr("加入我的最愛") } else { tr("移出我的最愛") });
             }
             Hit::Category => {
                 let next = self.viz.cat.next();
                 self.viz.set_category(next);
                 self.cfg.viz_category = next.key().to_string();
                 self.save_cfg();
-                self.toast(format!("分類：{}", next.label()));
+                self.toast(trf("分類：{0}", &[&next.label()]));
             }
             Hit::Shuffle => {
                 let on = !self.now_flag(|n| n.shuffle);
                 let _ = self.player.tx.send(player::Cmd::Shuffle(on));
-                self.toast(if on { "隨機播放：開" } else { "隨機播放：關" });
+                self.toast(if on { tr("隨機播放：開") } else { tr("隨機播放：關") });
             }
             Hit::Repeat => {
                 let next = match self.now_flag(|n| n.repeat) {
@@ -2867,12 +3584,27 @@ impl App {
                 let _ = self.player.tx.send(player::Cmd::Repeat(next));
                 // 用語照 web 版的 REPEAT_LABEL
                 self.toast(match next {
-                    smtc::Repeat::Off => "不重複",
-                    smtc::Repeat::Context => "重複專輯",
-                    smtc::Repeat::Track => "單曲重複",
+                    smtc::Repeat::Off => tr("不重複"),
+                    smtc::Repeat::Context => tr("重複專輯"),
+                    smtc::Repeat::Track => tr("單曲重複"),
                 });
             }
             Hit::Settings => self.prefs_want = true,
+            #[cfg(not(target_os = "android"))]
+            Hit::Search => self.toggle_hub(hub::Tab::Search),
+            // 以下是 Android 替鍵盤操作補的按鈕（電腦版點不到）
+            #[cfg(target_os = "android")]
+            Hit::Search => {
+                self.open_search();
+                if self.search.is_some() {
+                    droid::text_ask(TEXT_SEARCH, tr("搜尋"), "");
+                }
+            }
+            Hit::LyricsBack => self.set_view(View::Browse),
+            Hit::OffsetMinus => self.bump_offset(-100),
+            Hit::OffsetPlus => self.bump_offset(100),
+            Hit::OffsetReset => self.bump_offset(i64::MIN),
+            Hit::Translate => self.toggle_trans(),
             Hit::CloseSettings => self.settings_open = false,
             Hit::DeviceRow(i) => {
                 self.devices_sel = i;
@@ -2883,12 +3615,22 @@ impl App {
             Hit::CloseNotes => self.close_notes(),
             Hit::AboutGuide => {
                 if let Err(e) = oauth::open_in_browser(config::GUIDE_URL) {
-                    self.toast(format!("開不了瀏覽器：{e}"));
+                    self.toast(trf("開不了瀏覽器：{0}", &[&e]));
                 }
             }
+            #[cfg(target_os = "android")]
+            Hit::AboutLicenses => self.licenses = Some(Default::default()),
+            Hit::CloseLicenses => self.licenses = None,
+            Hit::LicensesBar(t) => {
+                if let Some(l) = self.licenses.as_mut() {
+                    l.drag = true;
+                    l.scroll_to(t);
+                }
+            }
+            #[cfg(not(target_os = "android"))]
             Hit::AboutLicenses => {
                 if let Err(e) = open_licenses() {
-                    self.toast(format!("開不了授權檔：{e}"));
+                    self.toast(trf("開不了授權檔：{0}", &[&e]));
                 }
             }
             Hit::AboutDisconnect if !self.about_confirm => self.about_confirm = true,
@@ -2896,9 +3638,13 @@ impl App {
                 let _ = self.player.tx.send(player::Cmd::Disconnect);
                 self.close_about();
             }
+            Hit::SetupDashboard if self.setup.as_ref().is_some_and(|s| s.solo) => {
+                soloist::install(&self.cfg, &self.paths, &self.player.shared, &self.player.tx);
+            }
+            Hit::SetupCopy if self.setup.as_ref().is_some_and(|s| s.solo) => self.solo_key(),
             Hit::SetupDashboard => {
                 if let Err(e) = oauth::open_in_browser(scene_setup::DASHBOARD_URL) {
-                    self.toast(format!("開不了瀏覽器：{e}"));
+                    self.toast(trf("開不了瀏覽器：{0}", &[&e]));
                 } else if let Some(st) = self.setup.as_mut() {
                     st.dash_opened = true;
                 }
@@ -2907,14 +3653,20 @@ impl App {
                 let ok = clipboard::set_text(&self.cfg.redirect_uri());
                 match self.setup.as_mut() {
                     Some(st) if ok => st.copied = true,
-                    _ => self.toast("複製失敗，請手動選取"),
+                    _ => self.toast(tr("複製失敗，請手動選取")),
                 }
             }
             Hit::SetupSave => self.setup_save(),
-            Hit::SetupClose => self.setup = None,
+            Hit::SetupInput => {
+                #[cfg(target_os = "android")]
+                if let Some(st) = &self.setup {
+                    droid::text_ask(TEXT_CLIENT_ID, "Spotify Client ID", &st.input.text);
+                }
+            }
+            Hit::SetupClose => self.close_setup(),
             Hit::OpenLrclib => {
                 if let Err(e) = oauth::open_in_browser("https://lrclib.net/") {
-                    self.toast(format!("開不了瀏覽器：{e}"));
+                    self.toast(trf("開不了瀏覽器：{0}", &[&e]));
                 }
             }
             Hit::PickerRow(i) => {
@@ -2997,7 +3749,7 @@ impl App {
                     }
                     update::Stage::Available { .. } => {
                         if let Err(e) = oauth::open_in_browser(&self.updater.page()) {
-                            self.toast(format!("開不了瀏覽器：{e}"));
+                            self.toast(trf("開不了瀏覽器：{0}", &[&e]));
                         }
                     }
                     update::Stage::Checking | update::Stage::Downloading { .. } | update::Stage::Ready => {}
@@ -3008,7 +3760,7 @@ impl App {
             settings::Item::Refresh => {
                 let _ = self.player.tx.send(player::Cmd::RefreshAlbums);
                 self.settings_open = false;
-                self.toast("重抓收藏清單中…");
+                self.toast(tr("重抓收藏清單中…"));
                 return;
             }
             // 這列是按鈕不是選項：看目前狀態決定要登入還是登出
@@ -3054,8 +3806,43 @@ impl App {
             settings::Item::Appearance => self.sync_appearance(),
             settings::Item::FontScale => self.sync_font(),
             // 曲名、清單這些下一幀就換；已經抓回來的歌詞要等下一首才照新設定
-            settings::Item::LyricsTraditional => zh::set_enabled(self.cfg.lyrics_traditional),
+            settings::Item::LyricsTraditional => apply_language(&self.cfg.language, self.cfg.lyrics_traditional),
+            // 下一幀就換好；只有開著的設定視窗標題要自己改
+            settings::Item::Language => {
+                apply_language(&self.cfg.language, self.cfg.lyrics_traditional);
+                if let Some(p) = self.prefs.as_ref().filter(|p| !p.is_embedded()) {
+                    p.window.set_title(tr("VitroDeck 設定"));
+                }
+            }
             settings::Item::LyricsAutoalign => self.sync_autoalign(),
+            settings::Item::BuiltinPlayer => {
+                let on = self.cfg.builtin_player;
+                if on && !soloist::configured(&self.cfg, &self.paths, &self.player.shared) {
+                    self.open_solo_setup();
+                } else if self.setup.as_ref().is_some_and(|s| s.solo) {
+                    self.setup = None;
+                    sync::lock(&self.player.shared.solo).wizard = false;
+                }
+                // 東西還沒齊就先不開，等精靈那邊存好金鑰
+                let can = { let v = sync::lock(&self.player.shared.solo); v.exe && v.key };
+                if !on || can {
+                    let _ = self.player.tx.send(player::Cmd::Builtin(on));
+                }
+            }
+            settings::Item::Browse => {
+                hub::set_on(self.cfg.browse);
+                if self.cfg.browse {
+                    let _ = self.player.tx.send(player::Cmd::RefreshQuiet);
+                } else {
+                    self.hub.close();
+                    self.hub.side = false;
+                    let _ = self.player.tx.send(player::Cmd::WantQueue(false));
+                    self.set_ime(false);
+                    self.hub_ime = false;
+                }
+                // 「已按讚的歌曲」要不要出現在封面流
+                self.albums_rev = u64::MAX;
+            }
             settings::Item::LyricsVerify => crate::align::set_verify(self.cfg.lyrics_verify),
             settings::Item::LyricsWordFill => crate::align::set_wordfill(self.cfg.lyrics_wordfill),
             // 拖曳中先不套：設定視窗會跟著縮放，滑桿就在游標底下跑掉。放開時（`DragEnd`）才套
@@ -3067,7 +3854,7 @@ impl App {
             // 舊面板這列是唯讀的，設定視窗才有「打開資料夾」鈕
             settings::Item::DataDir => {
                 if let Err(e) = std::process::Command::new("explorer").arg(&self.paths.data).spawn() {
-                    self.toast(format!("開不了資料夾：{e}"));
+                    self.toast(trf("開不了資料夾：{0}", &[&e]));
                 }
                 return;
             }
@@ -3080,8 +3867,8 @@ impl App {
     fn sync_autoalign(&mut self) {
         let on = self.cfg.lyrics_autoalign;
         let id = self.now_flag(|n| n.id.clone());
-        let mut g = self.player.shared.lyrics.lock().unwrap_or_else(|e| e.into_inner());
-        match g.as_mut().filter(|l| l.source != "loading" && !id.is_empty()) {
+        let mut g = sync::lock(&self.player.shared.lyrics);
+        match g.as_mut().filter(|l| l.source != "loading" && !id.is_empty()).map(Arc::make_mut) {
             Some(l) => {
                 crate::align::set_enabled(on, Some((&id, l)));
                 l.auto_ms = crate::align::auto_shift(&self.paths.lyrics, &id, l);
@@ -3129,7 +3916,7 @@ impl App {
         let id = self.player.shared.now.lock().ok().and_then(|g| g.as_ref().map(|n| n.id.clone()));
         let per_track = id.filter(|i| !i.is_empty()).and_then(|id| {
             let mut g = self.player.shared.lyrics.lock().ok()?;
-            let l = g.as_mut().filter(|l| l.source != "loading")?;
+            let l = g.as_mut().filter(|l| l.source != "loading").map(Arc::make_mut)?;
             // d 是「相對現在」的增量；0 鍵傳進來的是 i64::MIN，代表歸零（回到自動對齊的值）。
             // 從現在實際用的偏移起算，自動對齊修過的歌不會一按就跳回 0
             l.offset_ms = if d == i64::MIN { 0 } else { (l.track_shift() + d).clamp(-3000, 3000) };
@@ -3138,12 +3925,12 @@ impl App {
         });
         let per_track_ms = per_track.map(|(ms, _)| ms);
         match per_track {
-            Some((ms, true)) => self.toast(format!("這首歌詞時間 {ms:+}ms（自動對齊；全域 {:+}ms）", self.cfg.lyrics_offset_ms)),
-            Some((ms, false)) => self.toast(format!("這首歌詞時間 {ms:+}ms（全域 {:+}ms）", self.cfg.lyrics_offset_ms)),
+            Some((ms, true)) => self.toast(trf("這首歌詞時間 {0}ms（自動對齊；全域 {1}ms）", &[&format!("{ms:+}"), &format!("{:+}", self.cfg.lyrics_offset_ms)])),
+            Some((ms, false)) => self.toast(trf("這首歌詞時間 {0}ms（全域 {1}ms）", &[&format!("{ms:+}"), &format!("{:+}", self.cfg.lyrics_offset_ms)])),
             None => {
                 self.cfg.lyrics_offset_ms = if d == i64::MIN { 0 } else { (self.cfg.lyrics_offset_ms + d).clamp(-3000, 3000) };
                 self.save_cfg();
-                self.toast(format!("歌詞時間 {:+}ms", self.cfg.lyrics_offset_ms));
+                self.toast(trf("歌詞時間 {0}ms", &[&format!("{:+}", self.cfg.lyrics_offset_ms)]));
             }
         }
         crate::alignrec::offset(per_track_ms, self.cfg.lyrics_offset_ms);
@@ -3156,7 +3943,7 @@ impl App {
     fn set_cover_scale(&mut self, v: f32) {
         self.cfg.cover_scale = ((v * 100.0).round() / 100.0).clamp(0.5, 2.0);
         self.save_cfg();
-        self.toast(format!("封面大小 {:.0}%", self.cfg.cover_scale * 100.0));
+        self.toast(trf("封面大小 {0}%", &[&format!("{:.0}", self.cfg.cover_scale * 100.0)]));
     }
 
     /// 底部通知列講一句話。
@@ -3254,11 +4041,20 @@ impl App {
                 // 側面用 300px 就夠，中央那張才值得用 640
                 let url = if a.art_sm.is_empty() { &a.art } else { &a.art_sm };
                 let near = (i as f32 - centre).abs() <= ART_NEAR;
+                // 遠的畫不到，只佔位子讓索引對得上。以前每幀整個收藏的名字都複製一份
+                if !near {
+                    return scene_flow::Album {
+                        name: String::new(),
+                        artist: String::new(),
+                        art: art.placeholder.clone(),
+                        fx: Default::default(),
+                    };
+                }
                 scene_flow::Album {
                     name: a.name.clone(),
                     // 中央那張底下那行：專輯、清單、曲目各自不同
                     artist: a.subtitle(),
-                    art: if near { art.get(url) } else { art.get_cached(url) },
+                    art: art.get(url),
                     fx: Default::default(),
                 }
             })
@@ -3321,6 +4117,11 @@ impl App {
         if let Some(m) = from_poller {
             self.toast(m);
         }
+        // 內建播放配對好了，精靈就收起來
+        if self.setup.as_ref().is_some_and(|s| s.solo) && sync::lock(&self.player.shared.solo).stage == player::SoloStage::Ready {
+            self.close_setup();
+            self.toast(tr("內建播放設好了"));
+        }
         // 播放因為沒有裝置而失敗：直接把選單打開（web 版的 playAlbum 也是）
         let nd = self.player.shared.no_device_rev.load(std::sync::atomic::Ordering::Relaxed);
         if nd != self.no_device_seen {
@@ -3332,9 +4133,9 @@ impl App {
         }
 
         // 展開的曲目抓回來了
-        let tr = self.player.shared.tracks_rev.load(std::sync::atomic::Ordering::Relaxed);
-        if tr != self.tracks_seen {
-            self.tracks_seen = tr;
+        let rev = self.player.shared.tracks_rev.load(std::sync::atomic::Ordering::Relaxed);
+        if rev != self.tracks_seen {
+            self.tracks_seen = rev;
             let got = self.player.shared.tracks.lock().ok().and_then(|mut g| g.take());
             if let Some(t) = got {
                 self.on_tracks(t);
@@ -3387,29 +4188,40 @@ impl App {
                 }
             }
 
-        // 強調色：換歌才解一次封面小圖。封面還沒下載到就先維持原本的顏色
-        let key = match now.as_ref().filter(|n| !n.id.is_empty() && self.cfg.accent_follow) {
+        // 強調色與流動背景的顏色：換歌才解一次封面小圖。封面還沒下載到就先維持原本的
+        let art_key = match now.as_ref().filter(|n| !n.id.is_empty() && (self.cfg.accent_follow || self.cfg.lyrics_flow)) {
             Some(n) => match &n.art {
                 player::Art::Url(u) => u.clone(),
                 player::Art::SmtcThumb => n.id.clone(),
             },
             None => String::new(),
         };
-        if key.is_empty() {
-            if !self.accent.key.is_empty() || self.accent.to.is_some() {
-                self.accent.aim("", None);
-            }
-        } else if self.accent.want(&key) {
+        let accent_key = if self.cfg.accent_follow { art_key.as_str() } else { "" };
+        let accent_now = Some(self.accent.current(accent_none()).unwrap_or_else(accent_none));
+        if accent_key.is_empty() && (!self.accent.key.is_empty() || self.accent.to.is_some()) {
+            self.accent.aim("", None, accent_now);
+        }
+        let want_accent = !accent_key.is_empty() && self.accent.want(accent_key);
+        let want_hues = self.cfg.lyrics_flow && !art_key.is_empty() && self.bg_hues.want(&art_key);
+        if want_accent || want_hues {
             let bytes = match now.as_ref().map(|n| &n.art) {
                 Some(player::Art::SmtcThumb) => self.player.shared.thumb.lock().ok().and_then(|g| g.clone()),
-                _ => r.art.disk_bytes(&key),
+                _ => r.art.disk_bytes(&art_key),
             };
             // 還沒下載到就下一秒再試；下載到了卻解不開（例如 WebP）就當灰階，退回綠
             if let Some(b) = bytes {
-                self.accent.aim(&key, mini::accent_from_bytes(&b).flatten());
+                let px = mini::small_pixels(&b);
+                if want_accent {
+                    self.accent.aim(accent_key, px.as_deref().and_then(mini::accent_from_pixels).map(|c| [c]), accent_now);
+                }
+                if want_hues {
+                    // 第一次沒有舊的可以淡，直接到位
+                    let from = self.bg_hues.current(scene_now::HUES_NONE);
+                    self.bg_hues.aim(&art_key, Some(px.as_deref().map_or(scene_now::HUES_NONE, scene_now::hues)), from);
+                }
             }
         }
-        theme::set_accent(self.accent.current());
+        theme::set_accent(self.accent.current(accent_none()).map(|[c]| c));
 
         // 播放位置。輪詢是低頻的，中間靠本機時鐘內插補回來。
         // 拖進度條的時候顯示拖到的位置
@@ -3429,12 +4241,18 @@ impl App {
                 self.stir = Instant::now();
             }
             let guard = self.player.shared.lyrics.lock().ok();
-            let cur = guard.as_ref().and_then(|g| g.as_ref());
+            let cur = guard.as_ref().and_then(|g| g.as_deref());
             let synced = cur.filter(|l| l.has_words());
             let loading = cur.is_none_or(|l| l.source == "loading");
+            let has_text = scene_now::has_text(cur);
             let since = self.pv_track.1.elapsed().as_secs_f32();
             let (want, waiting) = pv::gate(self.cfg.lyrics_pv, v2, &mut self.pv_carry, loading, synced.is_some(), since);
             self.pv_want = want;
+            // PV 規劃要斷詞，詞典第一次建要幾百毫秒（手機上）：還在封面流就先在背景建，
+            // 不然第一次進歌詞頁會卡在等詞典
+            if want {
+                pv::seg::keep();
+            }
             if self.cfg.lyrics_pv && (synced.is_some() || self.pv_mix.value() > 0.0) {
                 self.pv_ear = Some(Instant::now());
             }
@@ -3472,6 +4290,13 @@ impl App {
             } else {
                 self.pv_mix.jump(to);
             }
+            // 一般歌詞頁的左欄：剛換歌先放出來讓人看是哪首（跟 PV 退回來待的時間一樣），沒歌詞可看就一直放著
+            let fold = if self.cfg.lyrics_fold && has_text && since >= pv::HOLD_S { 1.0 } else { 0.0 };
+            if self.view == View::Now {
+                self.fold_t.set(fold);
+            } else {
+                self.fold_t.jump(fold);
+            }
             if self.pv_mix.value() <= 0.0 && !self.pv_want {
                 self.pv_snap = None;
                 (self.pv_swap, self.pv_freeze) = (None, false);
@@ -3503,37 +4328,85 @@ impl App {
             }
         }
         self.vinyl_view = self.view;
+        // 流動背景：暫停時跟唱片一樣慢慢停下來
+        if self.view == View::Now && self.cfg.lyrics_flow {
+            let to = if now.as_ref().is_some_and(|n| n.playing) { 1.0 } else { 0.0 };
+            let dt = self.dt.clamp(0.0, 0.1);
+            self.flow_v += (to - self.flow_v) * (1.0 - (-dt / 0.7).exp());
+            self.flow_t += dt * self.flow_v;
+        }
         // 轉場中要畫兩個視圖：底層畫在 target，上層（淡入或淡出的那個）畫在 layer 再疊上去。
-        // 封面流 ⇄ 歌詞頁時封面流一定在上層，歌詞頁墊底（Python 版也是封面流在淡）
-        let layers: Vec<(View, bool)> = match &self.trans {
-            None => vec![(self.view, false)],
-            Some(tr) if tr.shared || tr.tucks() => vec![(View::Browse, true), (View::Now, false)],
-            Some(tr) => vec![(tr.from, true), (tr.to, false)],
-        };
+        // 上層全透明時只畫底層；封面流整片不透明，完全蓋住時只畫它（直接畫在 target）。
+        // 0.58 秒的轉場有一大半只看得到一頁，兩頁都畫在手機上一幀就超過 16ms
         let (tw, th) = (r.target.width, r.target.height);
-        if self.trans.is_some() {
+        // PV 的管線、字形圖集第一次建要幾十毫秒（手機上第一次進歌詞頁卡 80 ms）：
+        // 這首會演 PV 就在封面流先建好
+        if self.pv_want && r.pv.is_none() {
+            r.pv = Some(pv::Pv::new(&r.gpu, gfx::OFFSCREEN_FORMAT));
+        }
+        // 同理，正在唱的這幾句也先排好、字形先做好。開 App 後第一次要 50 ms、之後換句 5～10 ms，
+        // 所以等手停下來才做，不要卡在滑封面流的時候
+        if self.view == View::Browse
+            && self.trans.is_none()
+            && self.last_input.elapsed() > Duration::from_millis(1500)
+            && let (Some(pv), Some(s)) = (r.pv.as_mut(), self.pv_snap.as_ref())
+        {
+            pv.warm(&r.gpu, &mut r.text, (tw, th), &s.lyrics, &s.track, pv::style::Look::parse(&self.cfg.lyrics_pv_look), self.cfg.lyrics_pv_v2, s.ms_now());
+        }
+        if let Some(tr) = self.trans.as_mut() {
             if r.layer.as_ref().is_none_or(|l| l.width != tw || l.height != th) {
                 r.layer = Some(gfx::Offscreen::new(&r.gpu.device, tw, th));
+                tr.snap = false;
             }
         } else {
             r.layer = None;
         }
-        // 歌詞頁那一端的落點。PV 模式控制項收起來時唱片縮在左上角，要照歌詞頁這一幀實際畫的位置算，
+        // 封面流 ⇄ 歌詞頁：封面流畫一次進 layer（`frozen`），之後只畫歌詞頁再疊上去。
+        // 回封面流那頭封面流蓋滿以後改成直接即時畫，控制列從那裡接著升到定位
+        let (layers, layered): (Vec<(View, bool)>, bool) = match &self.trans {
+            None => (vec![(self.view, false)], false),
+            Some(tr) => {
+                let (top, bottom) = tr.views();
+                let a = tr.top_alpha();
+                if a <= 0.0 {
+                    (vec![(bottom, false)], false)
+                } else if a >= 1.0 && top == View::Browse && tr.to == View::Browse {
+                    (vec![(top, false)], false)
+                } else if tr.frozen() {
+                    let mut v = Vec::new();
+                    if !tr.snap {
+                        v.push((top, true));
+                    }
+                    // 封面流幾乎蓋滿（去程第一幀）時底下那頁看不到，不畫
+                    if a < 0.97 {
+                        v.push((bottom, false));
+                    }
+                    (v, true)
+                } else {
+                    (vec![(top, true), (bottom, false)], true)
+                }
+            }
+        };
+        let snapping = layers.iter().any(|&(_, on)| on);
+        // 歌詞頁這一幀的 chrome 與左欄自己收了多少。離開的途中停在按下去那一刻（`Trans::chrome0`）
+        let now_chrome = {
+            let ch = self.trans.as_ref().filter(|t| t.from == View::Now).map_or(self.chrome, |t| t.chrome0);
+            (ch, self.fold_t.value() * (1.0 - ch))
+        };
+        // 歌詞頁那一端的落點。左欄收起來時唱片縮在左上角，要照歌詞頁這一幀實際畫的位置算，
         // 不然替身會從（往）一般歌詞頁的大唱片位置飛，看起來像瞬移
         let now_end = self.trans.as_ref().filter(|t| t.shared).map(|_| {
             let (fw, fh) = gfx::logical(tw, th);
             let nl = ui::now(fw, fh);
-            let mix = self.pv_mix.value();
             // v2 換歌接著演、歌詞還沒到的那段，演的那份是空的
-            let pvc = self
+            let mix = self
                 .pv_snap
                 .as_ref()
-                .filter(|s| mix > 0.0 && (!s.lyrics.synced.is_empty() || self.cfg.lyrics_pv_v2))
-                .map(|_| {
-                    let ch = self.trans.as_ref().filter(|t| t.from == View::Now).map_or(self.chrome, |t| t.chrome0);
-                    scene_now::pv_chrome(mix, ch)
-                });
-            let art = scene_now::art_box(&nl, fh, pvc);
+                .filter(|s| !s.lyrics.synced.is_empty() || self.cfg.lyrics_pv_v2)
+                .map_or(0.0, |_| self.pv_mix.value());
+            let (ch, fold) = now_chrome;
+            let big = self.cfg.lyrics_disc.then(|| ui::art_big(fw, fh, self.cfg.vinyl)).flatten();
+            let art = scene_now::art_seen(&nl, fh, big, mix, ch, fold);
             let s = art.w;
             // 唱片模式落在中央那圈標籤（唱片直徑 86% 的 62%），不然就是整張方形封面
             if self.cfg.vinyl {
@@ -3620,28 +4493,29 @@ impl App {
                 };
                 let bg_prev = self.bg_flow.track(centre_art.as_ref());
                 let (sw_scale, sw_alpha) = self.swap.as_ref().map_or((1.0, 1.0), |s| s.fx());
-                let tr = self.trans.as_ref();
+                let trans = self.trans.as_ref();
                 let flow_fx = scene_flow::FlowFx {
                     bg_prev: bg_prev.as_ref().map(|(a, w)| (a, *w)),
                     scale: sw_scale,
                     alpha: sw_alpha,
                     // 去歌詞頁：中央那張整段都交給替身；回封面流：落地才接手
-                    hide_centre: tr.is_some_and(|t| t.shared && (t.to == View::Now || t.t() < LAND_S)),
+                    hide_centre: trans.is_some_and(|t| t.shared && (t.to == View::Now || t.t() < LAND_S)),
                     // 回封面流：替身落地那一刻倒影才出現，跟替身的影子一起交接 140ms
-                    centre_refl: tr.filter(|t| t.shared && t.to == View::Browse).map_or(1.0, |t| {
+                    centre_refl: trans.filter(|t| t.shared && t.to == View::Browse).map_or(1.0, |t| {
                         anim::EASE.at(anim::phase(t.t(), LAND_S, 0.14))
                     }),
-                    // 控制列：整條（含底下 14px 的留白）再多 4px 收出畫面，.34s
-                    bar_dy: tr.filter(|t| t.tucks()).map_or(0.0, |t| {
+                    // 控制列：整條（含底下 14px 的留白）再多 4px 收出畫面，.34s。
+                    // 畫進 layer 那張（只畫一次）照定位畫：去程是起點、回程是終點
+                    bar_dy: trans.filter(|t| t.tucks() && !on_layer).map_or(0.0, |t| {
                         let p = anim::STD.at(anim::phase(t.t(), 0.0, 0.34));
                         82.0 * if t.to == View::Now { p } else { 1.0 - p }
                     }),
                     bar_k,
                 };
                 // KTV 提詞（封面流頂端）。Python 版的 ktvTick
-                let ly_now = self.player.shared.lyrics.lock().ok().and_then(|g| g.clone());
                 let ktv_lines = if self.cfg.ktv && self.search.is_none() {
-                    match (ly_now.as_ref(), now.as_ref()) {
+                    let ly_now = self.player.shared.lyrics.lock().ok().and_then(|g| g.clone());
+                    match (ly_now.as_deref(), now.as_ref()) {
                         (Some(l), Some(n)) if !l.synced.is_empty() && !n.id.is_empty() => {
                             let pos = pos_now + lyrics::shift(&self.cfg, Some(l));
                             let i = scene_now::current_line(l, pos).map_or(-1, |i| i as i64);
@@ -3666,6 +4540,8 @@ impl App {
                     fx: flow_fx,
                     title: now.as_ref().map_or("", |n| n.title.as_str()),
                     artist: now.as_ref().map_or("", |n| n.artist.as_str()),
+                    album: now.as_ref().map_or("", |n| n.album.as_str()),
+                    browsing: self.flow_moved.is_some_and(|t| t.elapsed() < FLOW_PEEK),
                     art: bar_art,
                     pos_ms: pos_now,
                     dur_ms: now.as_ref().map_or(0, |n| n.duration_ms),
@@ -3674,6 +4550,7 @@ impl App {
                     repeat: now.as_ref().map_or(Default::default(), |n| n.repeat),
                     tools,
                     vol_drag: self.vol_drag,
+                    seek_drag: self.seek_drag.is_some(),
                     back: back.as_ref().map(|(n, w)| (n.as_str(), *w)),
                     roll,
                 };
@@ -3693,7 +4570,7 @@ impl App {
                         n.duration_ms,
                         n.playing,
                     ),
-                    None => ("沒有播放中".into(), String::new(), String::new(), 0, 0, false),
+                    None => (tr("沒有播放中").into(), String::new(), String::new(), 0, 0, false),
                 };
                 // 縮圖的上傳統一在上面做過了，這裡只負責拿
                 let art = match &now {
@@ -3704,7 +4581,7 @@ impl App {
                     None => r.art.placeholder.clone(),
                 };
                 // 歌詞捲動：換句時從上一句滑過來。換歌或歌詞剛到貨就直接跳，不要從頭捲下來
-                if let Some(l) = ly.as_ref() {
+                if let Some(l) = ly.as_deref() {
                     let key = format!("{}|{}|{}", now.as_ref().map_or("", |n| n.id.as_str()), l.source, l.synced.len());
                     let cur = scene_now::current_line(l, pos + lyrics::shift(&self.cfg, Some(l))).map_or(-1.0, |i| i as f32);
                     if key != self.lyric_for {
@@ -3738,8 +4615,8 @@ impl App {
                 // 滑鼠停在哪句：每幀重算，因為歌詞自己會捲，滑鼠不動底下的句子也會換
                 // （疊層開著就不算；`r` 借走了 self.r，這裡只能直接讀欄位）
                 let covered = self.picker.is_some() || self.settings_open || self.help_open
-                    || self.about_open || self.devices_open || self.setup.is_some() || self.notes_open;
-                let over = (self.cursor_in && !covered)
+                    || self.about_open || self.devices_open || self.setup.is_some() || self.notes_open || self.hub.open;
+                let over = (self.cursor_in && !covered && (!self.cursor_hidden || cfg!(target_os = "android")))
                     .then(|| self.lyric_hits.at(self.cursor.0, self.cursor.1))
                     .flatten();
                 if over != self.lyric_hover.0 {
@@ -3787,9 +4664,9 @@ impl App {
                     position_ms: pos,
                     // 時間補償只加在比對歌詞用的位置上 ——
                     // 進度條與時間顯示的仍然是真的播放位置。
-                    lyric_ms: pos + lyrics::shift(&self.cfg, ly.as_ref()),
+                    lyric_ms: pos + lyrics::shift(&self.cfg, ly.as_deref()),
                     duration_ms: dur,
-                    lyrics: ly.as_ref(),
+                    lyrics: ly.as_deref(),
                     playing,
                     shuffle: now.as_ref().is_some_and(|n| n.shuffle),
                     repeat: now.as_ref().map_or(Default::default(), |n| n.repeat),
@@ -3798,7 +4675,11 @@ impl App {
                     show_trans: self.cfg.lyrics_trans,
                     tools,
                     vol_drag: self.vol_drag,
+                    seek_drag: self.seek_drag.is_some(),
                     vinyl: self.cfg.vinyl.then_some(&self.vinyl),
+                    fold: now_chrome.1,
+                    big: self.cfg.lyrics_disc,
+                    flow: self.cfg.lyrics_flow.then(|| scene_now::Flow { t: self.flow_t, hues: self.bg_hues.current(scene_now::HUES_NONE).unwrap_or(scene_now::HUES_NONE) }),
                 };
                 let mix = self.pv_mix.value();
                 let pv_in = if let Some(s) = self.pv_snap.as_ref().filter(|_| mix > 0.0) {
@@ -3819,7 +4700,7 @@ impl App {
                         artist: &s.artist,
                         duration: s.dur,
                         now: Instant::now(),
-                        chrome: self.trans.as_ref().filter(|t| t.from == View::Now).map_or(self.chrome, |t| t.chrome0),
+                        chrome: now_chrome.0,
                         look: pv::style::Look::parse(&self.cfg.lyrics_pv_look),
                         caption: self.cfg.lyrics_pv_caption,
                         tw: pv::Tweak::of(&self.cfg),
@@ -3829,16 +4710,16 @@ impl App {
                 } else {
                     None
                 };
-                scene_now::render_with(
-                    &r.gpu, tgt, &mut r.quads, &mut r.glass, &mut r.text, &nn, self.chrome,
-                    self.hover, pv_in,
-                )
+                let cv = canvas::Canvas {
+                    gpu: &r.gpu, target: tgt, quads: &mut r.quads, glass: &mut r.glass, text: &mut r.text,
+                };
+                scene_now::render(cv, &nn, self.chrome, self.hover, pv_in)
                 .map(|h| self.lyric_hits = h)
             }
             View::Viz => {
                 let track = match &now {
                     Some(n) => format!("{} — {}", n.artist, n.title),
-                    None => "沒有播放中".to_string(),
+                    None => tr("沒有播放中").to_string(),
                 };
                 scene_viz::render(
                     &r.gpu, tgt, &mut r.quads, &mut r.glass, &mut r.text, &mut self.viz,
@@ -3854,23 +4735,18 @@ impl App {
             crate::warn!("算圖失敗：{e}");
             return;
         }
+        if snapping && let Some(tr) = self.trans.as_mut().filter(|t| t.frozen()) {
+            tr.snap = true;
+        }
         // 合成：上層照轉場進度淡入淡出，替身最後畫
         if let (Some(tr), Some(layer)) = (&self.trans, &r.layer) {
             use anim::{phase, EASE, VIEW as EV};
             let t = tr.t();
-            let top_a = if tr.shared || tr.tucks() {
-                if tr.to == View::Now {
-                    1.0 - EASE.at(phase(t, 0.0, 0.34 * 0.62))
-                } else {
-                    EASE.at(phase(t, 0.1, 0.34 * 0.62))
-                }
-            } else {
-                1.0 - EASE.at(phase(t, 0.0, 0.34 * 0.7))
-            };
+            let top_a = tr.top_alpha();
             let (fw, fh) = gfx::logical(tw, th);
-            let layer_tex = Arc::new(layer.texture.create_view(&Default::default()));
             r.quads.begin(&r.gpu);
-            if top_a > 0.0 {
+            if layered && top_a > 0.0 {
+                let layer_tex = Arc::new(layer.texture.create_view(&Default::default()));
                 r.quads.push_tex(quad::Quad::new(0.0, 0.0, fw, fh).textured().color(theme::tex(top_a)), &layer_tex);
             }
             if let Some(f) = &tr.fly {
@@ -3903,6 +4779,76 @@ impl App {
             r.gpu.queue.submit([enc.finish()]);
         }
 
+        // 游標：打字後的 0.6 秒內一直亮，之後每 0.53 秒切一次（Windows 的預設）
+        let ct = self.caret_t.elapsed().as_secs_f32();
+        let caret_on = ct < 0.6 || ((ct - 0.6) / 0.53) as u32 % 2 == 1;
+        let mut ime_at: Option<(f32, f32)> = None;
+        let beside = scene_hub::beside(gfx::logical(r.target.width, r.target.height).0, r.text.font_scale());
+        let side = self.hub.side && self.view == View::Browse && (!self.hub.open || beside);
+        let (hub_k, side_k) = (self.hub_t.value(), self.side_t.value());
+        if self.hub.open || side || hub_k > 0.0 || side_k > 0.0 {
+            let playing = match now.as_ref() {
+                Some(n) if !n.track_uri.is_empty() => n.track_uri.clone(),
+                Some(n) => self.player.shared.meta.lock().ok().filter(|m| m.id == n.id).map(|m| m.uri.clone()).unwrap_or_default(),
+                None => String::new(),
+            };
+            if side || side_k > 0.0 {
+                let cv = canvas::Canvas {
+                    gpu: &r.gpu, target: &r.target, quads: &mut r.quads, glass: &mut r.glass, text: &mut r.text,
+                };
+                let v = scene_hub::View {
+                    art: &mut r.art,
+                    fit: &mut self.hub_fit,
+                    hover: match self.hover {
+                        Some(ui::Hit::Side(h)) => Some(h),
+                        _ => None,
+                    },
+                    playing: &playing,
+                    caret_on: false,
+                    show: side_k,
+                    side: side_k,
+                    bar: true,
+                };
+                if let Err(e) = scene_hub::render_side(cv, &mut self.hub, v) {
+                    crate::warn!("待播清單畫不出來：{e}");
+                }
+            }
+            if self.hub.open || hub_k > 0.0 {
+                // 退場途中換到別頁也照原本的高度，不要跳一下
+                if self.hub.open {
+                    self.hub_bar = self.view == View::Browse;
+                }
+                let cv = canvas::Canvas {
+                    gpu: &r.gpu, target: &r.target, quads: &mut r.quads, glass: &mut r.glass, text: &mut r.text,
+                };
+                let v = scene_hub::View {
+                    art: &mut r.art,
+                    fit: &mut self.hub_fit,
+                    hover: match self.hover {
+                        Some(ui::Hit::Hub(h)) => Some(h),
+                        _ => None,
+                    },
+                    playing: &playing,
+                    caret_on: caret_on && self.hub.open,
+                    show: hub_k,
+                    side: side_k,
+                    bar: self.hub_bar,
+                };
+                match scene_hub::render(cv, &mut self.hub, v) {
+                    Ok(at) => ime_at = at.filter(|_| self.hub.open),
+                    Err(e) => crate::warn!("瀏覽面板畫不出來：{e}"),
+                }
+            }
+        }
+        // 畫完才起跑：第一幀要排一整頁的字，算進動畫時間的話開頭會跳一格
+        for (t, on) in [(&mut self.hub_t, self.hub.open), (&mut self.side_t, side)] {
+            if on {
+                t.set_eased(1.0, theme::dur::PANEL_IN, anim::VIEW);
+            } else {
+                t.set_eased(0.0, theme::dur::PANEL_OUT, anim::STD);
+            }
+        }
+
         // 設定面板疊在最上面。底下那頁照樣每幀重畫，所以面板也要每幀重疊一次。
         if self.settings_open {
             let logged_in =
@@ -3914,7 +4860,7 @@ impl App {
                 && logged_in
                 && self.player.shared.need_reauth.load(std::sync::atomic::Ordering::Relaxed)
             {
-                msg = "需要重新授權（按一下）".into();
+                msg = tr("需要重新授權（按一下）").into();
             }
             if let Err(e) = scene_settings::render(
                 &r.gpu, &r.target, &mut r.quads, &mut r.glass, &mut r.text, &self.cfg, logged_in,
@@ -3945,7 +4891,13 @@ impl App {
                 crate::warn!("裝置選單畫不出來：{e}");
             }
         }
-        if self.about_open {
+        if let Some(st) = self.licenses.as_mut() {
+            if let Err(e) = scene_licenses::render(
+                &r.gpu, &r.target, &mut r.quads, &mut r.glass, &mut r.text, st, self.hover,
+            ) {
+                crate::warn!("授權全文畫不出來：{e}");
+            }
+        } else if self.about_open {
             let dir = self.paths.data.display().to_string();
             if let Err(e) = scene_about::render(
                 &r.gpu, &r.target, &mut r.quads, &mut r.glass, &mut r.text, self.hover, &dir,
@@ -3954,10 +4906,10 @@ impl App {
                 crate::warn!("關於畫不出來：{e}");
             }
         }
-        if self.notes_open {
-            if let Err(e) = scene_notes::render(&r.gpu, &r.target, &mut r.quads, &mut r.glass, &mut r.text, self.hover) {
-                crate::warn!("更新內容畫不出來：{e}");
-            }
+        if self.notes_open
+            && let Err(e) = scene_notes::render(&r.gpu, &r.target, &mut r.quads, &mut r.glass, &mut r.text, self.hover)
+        {
+            crate::warn!("更新內容畫不出來：{e}");
         }
         if self.help_open {
             let viz_on = self.cfg.viz_enabled;
@@ -3968,10 +4920,6 @@ impl App {
             }
         }
 
-        // 游標：打字後的 0.6 秒內一直亮，之後每 0.53 秒切一次（Windows 的預設）
-        let ct = self.caret_t.elapsed().as_secs_f32();
-        let caret_on = ct < 0.6 || ((ct - 0.6) / 0.53) as u32 % 2 == 1;
-        let mut ime_at: Option<(f32, f32)> = None;
         if let (Some(input), View::Browse) = (&self.search, self.view) {
             let no_match = self.filtered.as_ref().is_some_and(|f| f.is_empty());
             match scene_search::render_search(
@@ -4001,7 +4949,7 @@ impl App {
         if let Some(st) = &self.setup
             && let Err(e) = scene_setup::render(
                 &r.gpu, &r.target, &mut r.quads, &mut r.glass, &mut r.text, st,
-                &self.cfg.redirect_uri(), caret_on, self.hover,
+                &sync::lock(&self.player.shared.solo).clone(), &self.cfg.redirect_uri(), caret_on, self.hover,
             ) {
                 crate::warn!("設定精靈畫不出來：{e}");
             }
@@ -4040,13 +4988,14 @@ impl App {
         // 離屏貼到畫面上
         use wgpu::CurrentSurfaceTexture as Cst;
         let t_wait = Instant::now();
-        let acquired = r.surface.get_current_texture();
+        let Some(surface) = r.surface.as_ref() else { return };
+        let acquired = surface.get_current_texture();
         self.prof_wait += t_wait.elapsed();
         let frame = match acquired {
             Cst::Success(f) | Cst::Suboptimal(f) => f,
             Cst::Timeout | Cst::Occluded | Cst::Validation => return,
             Cst::Outdated | Cst::Lost => {
-                r.surface.configure(&r.gpu.device, &r.surf_config);
+                surface.configure(&r.gpu.device, &r.surf_config);
                 return;
             }
         };
@@ -4057,7 +5006,9 @@ impl App {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("present") });
         {
             let mut pass = gfx::pass(&mut enc, &view, "blit", Some(wgpu::Color::BLACK));
-            r.blit.draw(&r.gpu, &mut pass, &r.target.view);
+            // Android 的設定畫面蓋在整個主畫面上
+            let src = self.prefs.as_ref().and_then(|p| p.overlay()).unwrap_or(&r.target.view);
+            r.blit.draw(&r.gpu, &mut pass, src);
         }
         // 燈條追光：文字 PV 演著、主視窗在前景，燈條那頭又有訂閱才做
         let glow = self.focused && self.view == View::Now && self.pv_mix.value() > 0.0 && ledfeed::glow_wanted();
@@ -4081,11 +5032,184 @@ impl App {
         if w == 0 || h == 0 {
             return;
         }
+        let (w, h) = render_size(w, h);
         r.surf_config.width = w;
         r.surf_config.height = h;
-        r.surface.configure(&r.gpu.device, &r.surf_config);
+        if let Some(s) = &r.surface {
+            s.configure(&r.gpu.device, &r.surf_config);
+        }
         r.target = gfx::Offscreen::new(&r.gpu.device, w, h);
         r.layer = None;
+    }
+
+    /// 觸控轉成滑鼠事件，交給原本的滑鼠處理。手機沒有懸停也沒有滾輪，所以：
+    /// - 點一下在放開時才送「按下＋放開」，滑動途中不會誤按到封面；
+    /// - 按在進度條、音量上直接開始拖；
+    /// - 滑動換算成滾輪：封面流看左右，其他畫面看上下（手指往上推＝內容往下捲）；
+    /// - 放開後送「游標離開」，懸停的反白不會留在畫面上
+    fn on_touch(&mut self, el: &ActiveEventLoop, id: WindowId, t: winit::event::Touch) {
+        use winit::event::{MouseScrollDelta, TouchPhase};
+        let dev = t.device_id;
+        let k = gfx::scale();
+        // 觸控給的是視窗的實體像素；主畫面畫在縮小的畫布上，要換成畫布的像素。
+        // 設定畫面（全解析度、自己換算）照原值
+        let mut t = t;
+        if !self.prefs.as_ref().is_some_and(|p| p.is_embedded()) {
+            t.location.x *= RENDER_K as f64;
+            t.location.y *= RENDER_K as f64;
+        }
+        let at = (t.location.x as f32 / k, t.location.y as f32 / k);
+        let moved = WindowEvent::CursorMoved { device_id: dev, position: t.location };
+        let button = |state| WindowEvent::MouseInput { device_id: dev, state, button: MouseButton::Left };
+        match t.phase {
+            TouchPhase::Started => {
+                if self.touch.is_some() {
+                    return;
+                }
+                // 要在送出「移動」之前看，那一下會把左欄叫出來
+                let folded = !self.pv_want && self.folded() && !self.prefs.as_ref().is_some_and(|p| p.is_embedded());
+                let seen = self.last_mouse;
+                self.window_event(el, id, moved);
+                if folded {
+                    self.last_mouse = seen;
+                }
+                let drag = match self.prefs.as_ref().filter(|p| p.is_embedded()) {
+                    Some(p) => p.wants_drag(t.location.x, t.location.y),
+                    None => matches!(
+                        self.hit_test(),
+                        Some(ui::Hit::Seek(_) | ui::Hit::Volume(_) | ui::Hit::LicensesBar(_))
+                    ),
+                };
+                if let Some(l) = self.licenses.as_mut() {
+                    l.stop();
+                }
+                if drag {
+                    self.window_event(el, id, button(ElementState::Pressed));
+                }
+                let mode = if drag { FingerMode::Drag } else { FingerMode::Tap };
+                self.touch = Some(Finger { id: t.id, start: at, last: at, mode, vel: 0.0, at: Instant::now(), folded });
+            }
+            TouchPhase::Moved => {
+                let Some(f) = self.touch.as_mut().filter(|f| f.id == t.id) else { return };
+                let (dx, dy) = (at.0 - f.last.0, at.1 - f.last.1);
+                f.last = at;
+                if f.mode == FingerMode::Tap
+                    && (at.0 - f.start.0).abs().max((at.1 - f.start.1).abs()) > TAP_SLOP
+                {
+                    f.mode = FingerMode::Scroll;
+                }
+                let mode = f.mode;
+                self.window_event(el, id, moved);
+                if mode == FingerMode::Scroll {
+                    // 滾輪處理是 60 邏輯像素一格；封面流一格是一張封面，手指要多走一點
+                    let browse = self.flow_on_top();
+                    let px = if browse { dx * 0.5 } else { dy };
+                    if (browse || self.licenses.is_some()) && let Some(f) = self.touch.as_mut() {
+                        // 跟滾輪那邊同一個換算：60 邏輯像素一張。授權全文是像素
+                        let unit = if browse { 60.0 } else { 1.0 };
+                        let now = Instant::now();
+                        let dt = now.duration_since(f.at).as_secs_f32().max(0.004);
+                        f.vel = f.vel * 0.6 + (-px / unit / dt) * 0.4;
+                        f.at = now;
+                    }
+                    let delta = MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, (px * k) as f64));
+                    self.window_event(el, id, WindowEvent::MouseWheel { device_id: dev, delta, phase: TouchPhase::Moved });
+                }
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                let Some(f) = self.touch.take_if(|f| f.id == t.id) else { return };
+                let seen = self.last_mouse;
+                let mut wake = false;
+                self.window_event(el, id, moved);
+                match f.mode {
+                    // 左欄收著：點一下只叫它出來。捲過歌詞、正在挑要跳到哪句的時候例外，點到句子照跳
+                    FingerMode::Tap
+                        if t.phase == TouchPhase::Ended
+                            && f.folded
+                            && !(self.lyric_manual.is_some() && matches!(self.hit_test(), Some(ui::Hit::Lyric(_)))) =>
+                    {
+                        wake = true;
+                    }
+                    FingerMode::Tap if t.phase == TouchPhase::Ended => {
+                        self.window_event(el, id, button(ElementState::Pressed));
+                        self.window_event(el, id, button(ElementState::Released));
+                    }
+                    FingerMode::Drag => self.window_event(el, id, button(ElementState::Released)),
+                    FingerMode::Scroll => {
+                        if let Some(l) = self.licenses.as_mut() {
+                            l.fling(f.release_vel());
+                        } else {
+                            self.snap_flow(&f);
+                        }
+                    }
+                    _ => {}
+                }
+                // 上面送的那幾個滑鼠事件會把左欄叫出來；收著的時候只有點一下才叫
+                if f.folded {
+                    self.last_mouse = if wake { Instant::now() } else { seen };
+                }
+                self.window_event(el, id, WindowEvent::CursorLeft { device_id: dev });
+            }
+        }
+    }
+
+    /// 手指是在左欄收著的時候按下的，還沒放開
+    fn touch_folded(&self) -> bool {
+        self.touch.as_ref().is_some_and(|f| f.folded)
+    }
+
+    /// 手指滑的是不是封面流：在那一頁，而且上面沒蓋東西
+    fn flow_on_top(&self) -> bool {
+        self.view == View::Browse
+            && !self.prefs.as_ref().is_some_and(|p| p.is_embedded())
+            && self.picker.is_none()
+            && self.search.is_none()
+            && self.setup.is_none()
+            && self.licenses.is_none()
+            && !self.settings_open
+            && !self.hub.open
+            && !self.devices_open
+            && !self.about_open
+            && !self.notes_open
+            && !self.help_open
+    }
+
+    /// 封面流滑完放手：停在某一張正中間，不會停在兩張之間。甩得快就照速度多滑幾張
+    fn snap_flow(&mut self, f: &Finger) {
+        let n = self.album_count() as f32;
+        if !self.flow_on_top() || n <= 0.0 {
+            return;
+        }
+        let fling = (f.release_vel() * 0.18).clamp(-6.0, 6.0);
+        self.target_centre = (self.target_centre + fling).round().clamp(0.0, n - 1.0);
+        self.flow_moved = Some(Instant::now());
+    }
+
+    /// 從背景回來（Android）：同一個視窗物件、新的原生視窗，在它上面重開交換鏈。
+    /// 格式沿用第一次挑的（同一張 GPU、同一種表面）；大小可能變了（轉向），照現在的重設
+    fn resume_surface(&mut self) {
+        let Some(w) = self.window.clone() else { return };
+        let size = w.inner_size();
+        let (sw, sh) = (size.width.max(1), size.height.max(1));
+        let Some(r) = self.r.as_mut() else { return };
+        if r.surface.is_none() {
+            match r.instance.create_surface(w.clone()) {
+                Ok(s) => r.surface = Some(s),
+                Err(e) => {
+                    crate::warn!("回到前景時開不了交換鏈：{e}");
+                    return;
+                }
+            }
+        }
+        if render_size(sw, sh) != (r.surf_config.width, r.surf_config.height) {
+            self.resize(sw, sh);
+        } else if let Some(s) = &r.surface {
+            s.configure(&r.gpu.device, &r.surf_config);
+        }
+        self.occluded = false;
+        let _ = self.player.tx.send(player::Cmd::Visible(true));
+        self.sync_volume();
+        w.request_redraw();
     }
 }
 
@@ -4094,6 +5218,10 @@ impl ApplicationHandler<UserEv> for App {
         match ev {
             UserEv::Activate | UserEv::Tray(tray::Cmd::Open) => self.bring_front(el),
             UserEv::Tray(tray::Cmd::Quit) | UserEv::UpdateReady => self.quit(el),
+            #[cfg(target_os = "android")]
+            UserEv::Droid(droid::Ev::Back) => self.back(el),
+            #[cfg(target_os = "android")]
+            UserEv::Droid(droid::Ev::Text { kind, text, state }) => self.droid_text(kind, text, state),
             // 只改設定，真正開關視窗在 about_to_wait 的 sync_mini
             UserEv::Tray(tray::Cmd::Mini) => {
                 self.cfg.mini_enabled = !self.cfg.mini_enabled;
@@ -4111,6 +5239,7 @@ impl ApplicationHandler<UserEv> for App {
 
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.r.is_some() {
+            self.resume_surface();
             return;
         }
         // 指定螢幕。`screen` 是索引，對應 `available_monitors()` 的順序 ——
@@ -4168,7 +5297,7 @@ impl ApplicationHandler<UserEv> for App {
         let gpu = gfx::Gpu { device, queue, adapter_name: info.name.clone() };
 
         let size = window.inner_size();
-        let (w, h) = (size.width.max(1), size.height.max(1));
+        let (w, h) = render_size(size.width.max(1), size.height.max(1));
         let mut surf_config =
             surface.get_default_config(&adapter, w, h).expect("surface 沒有可用設定");
         surf_config.width = w;
@@ -4179,8 +5308,16 @@ impl ApplicationHandler<UserEv> for App {
         if surface.get_capabilities(&adapter).formats.contains(&plain) {
             surf_config.format = plain;
         }
+        // 電腦版自己等垂直同步（見 `vsync`）。沒有 Mailbox 的顯示卡、Android 照舊用 FIFO；
+        // `VITRO_PRESENT=fifo` 可以強制用回去
+        if cfg!(windows)
+            && surface.get_capabilities(&adapter).present_modes.contains(&wgpu::PresentMode::Mailbox)
+            && std::env::var("VITRO_PRESENT").as_deref() != Ok("fifo")
+        {
+            surf_config.present_mode = wgpu::PresentMode::Mailbox;
+        }
         surface.configure(&gpu.device, &surf_config);
-        println!("交換鏈格式：{:?}", surf_config.format);
+        println!("交換鏈格式：{:?} {:?}", surf_config.format, surf_config.present_mode);
         let fmt = gfx::OFFSCREEN_FORMAT;
         let r = Render {
             target: gfx::Offscreen::new(&gpu.device, w, h),
@@ -4191,7 +5328,7 @@ impl ApplicationHandler<UserEv> for App {
             blit: gfx::Blit::new(&gpu, surf_config.format),
             art: art::ArtCache::new(&gpu, self.paths.cache.join("art")),
             veil: scene_flow::Veil::new(&gpu),
-            surface,
+            surface: Some(surface),
             surf_config,
             gpu,
             layer: None,
@@ -4213,6 +5350,16 @@ impl ApplicationHandler<UserEv> for App {
         if std::env::var_os("VITRO_PREFS").is_some() {
             self.prefs_want = true;
         }
+    }
+
+    /// Android 切到背景：視窗會被系統收回，交換鏈跟著丟掉，當成被遮住（停畫、拉長輪詢）。
+    /// 電腦版不會叫到這裡
+    fn suspended(&mut self, _el: &ActiveEventLoop) {
+        if let Some(r) = self.r.as_mut() {
+            r.surface = None;
+        }
+        self.occluded = true;
+        let _ = self.player.tx.send(player::Cmd::Visible(false));
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
@@ -4248,9 +5395,24 @@ impl ApplicationHandler<UserEv> for App {
             self.mini_event(el, &ev);
             return;
         }
-        if self.prefs.as_ref().is_some_and(|p| p.id() == id) {
-            self.prefs_event(el, &ev);
-            return;
+        if let Some(p) = self.prefs.as_mut().filter(|p| p.id() == id) {
+            // Android 的設定畫面跟主畫面同一個視窗：輸入給設定，其他（重畫、大小、觸控）主畫面照常處理
+            let input = matches!(
+                ev,
+                WindowEvent::CursorMoved { .. }
+                    | WindowEvent::CursorLeft { .. }
+                    | WindowEvent::MouseInput { .. }
+                    | WindowEvent::MouseWheel { .. }
+                    | WindowEvent::KeyboardInput { .. }
+                    | WindowEvent::ModifiersChanged(_)
+            );
+            if !p.is_embedded() || input {
+                self.prefs_event(el, &ev);
+                return;
+            }
+            if matches!(ev, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
+                p.dirty = true;
+            }
         }
         if is_input(&ev) {
             self.last_input = Instant::now();
@@ -4269,6 +5431,7 @@ impl ApplicationHandler<UserEv> for App {
                 // 按著切走的話放開那下收不到
                 if !*f {
                     self.mouse_down = false;
+                    self.hub.drag = None;
                 }
             }
             WindowEvent::CursorMoved { .. } => self.cursor_in = true,
@@ -4288,7 +5451,13 @@ impl ApplicationHandler<UserEv> for App {
             WindowEvent::CloseRequested => self.quit(el),
             WindowEvent::Resized(s) => self.resize(s.width, s.height),
             // 拖到另一個縮放不同的螢幕。winit 接著會送一個新大小的 Resized
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => gfx::set_scale(gfx::zoomed(scale_factor)),
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                let k = match &self.window {
+                    Some(w) if cfg!(target_os = "android") => main_scale(w),
+                    _ => gfx::zoomed(scale_factor),
+                };
+                gfx::set_scale(k);
+            }
             // 視窗被蓋住就告訴 poller，讓它拉長輪詢間隔省 Spotify 的配額。
             // 這是 Python 版就有的行為（前端回報可見性）。
             // 主視窗也跟著停畫（`pace`），迷你視窗照常
@@ -4306,7 +5475,7 @@ impl ApplicationHandler<UserEv> for App {
                 let at = (position.x as f32 / k, position.y as f32 / k);
                 // 位置沒變的移動不算動（Windows 偶爾會送，藏游標時也可能送一次）：
                 // 不然文字 PV 收起的控制列會被叫回來、游標一藏就又出來
-                if (at.0 - self.cursor.0).abs() + (at.1 - self.cursor.1).abs() > 0.5 {
+                if (at.0 - self.cursor.0).abs() + (at.1 - self.cursor.1).abs() > 0.5 && !self.touch_folded() {
                     self.last_mouse = Instant::now();
                 }
                 self.cursor = at;
@@ -4318,20 +5487,27 @@ impl ApplicationHandler<UserEv> for App {
                         let t = ui::slider_t(&r, self.cursor.0);
                         self.set_volume((t * 100.0).round() as i32, false);
                     }
+                if self.licenses.as_ref().is_some_and(|l| l.drag)
+                    && let Some(r) = self.r.as_ref()
+                {
+                    let (fw, fh) = gfx::logical(r.target.width, r.target.height);
+                    let t = scene_licenses::bar_t(&scene_licenses::layout(fw, fh), self.cursor.1);
+                    if let Some(l) = self.licenses.as_mut() {
+                        l.scroll_to(t);
+                    }
+                }
+                self.drag_hub();
                 let was = self.hover;
                 self.hover = self.hit_test();
                 // 拖進度條時游標滑出那條也要維持「在進度條上」，圓鈕才不會不見
                 if let Some(t) = self.seek_drag {
                     self.hover = Some(ui::Hit::Seek(t));
                 }
-                // 滑鼠移到音量上才問一次目前的音量（SMTC 不給），而且距上次夠久才問
+                // 滑鼠移到音量上才問一次目前的音量。手指沒有「移到上面」，碰到就是在調了，
+                // 這時候問回來的是調之前的值；手機改成換頁、回到前景時問
                 let on_vol = |h: Option<ui::Hit>| matches!(h, Some(ui::Hit::Volume(_)) | Some(ui::Hit::Mute));
-                if on_vol(self.hover)
-                    && !on_vol(was)
-                    && self.vol_synced.is_none_or(|t| t.elapsed() > Duration::from_secs(15))
-                {
-                    self.vol_synced = Some(Instant::now());
-                    let _ = self.player.tx.send(player::Cmd::SyncVolume);
+                if !cfg!(target_os = "android") && on_vol(self.hover) && !on_vol(was) {
+                    self.sync_volume();
                 }
                 // 停在可以點的東西上就換成手指游標，這是唯一的「這裡能點」提示
                 if let Some(win) = &self.window {
@@ -4343,6 +5519,7 @@ impl ApplicationHandler<UserEv> for App {
                 }
             }
             WindowEvent::CursorLeft { .. } => self.hover = None,
+            WindowEvent::Touch(t) => self.on_touch(el, id, t),
             WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. }
                 if self.seek_drag.is_some() =>
             {
@@ -4351,11 +5528,23 @@ impl ApplicationHandler<UserEv> for App {
                 }
             }
             WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. }
+                if self.hub.drag.is_some() =>
+            {
+                self.hub.drop_row();
+            }
+            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. }
                 if self.vol_drag =>
             {
                 // 放開才確定送出最後那個值
                 self.vol_drag = false;
                 self.flush_volume(true);
+            }
+            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. }
+                if self.licenses.as_ref().is_some_and(|l| l.drag) =>
+            {
+                if let Some(l) = self.licenses.as_mut() {
+                    l.drag = false;
+                }
             }
             WindowEvent::MouseInput { state, button, .. }
                 if state == ElementState::Pressed && button == MouseButton::Left =>
@@ -4377,7 +5566,9 @@ impl ApplicationHandler<UserEv> for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                self.last_mouse = Instant::now();
+                if !self.touch_folded() {
+                    self.last_mouse = Instant::now();
+                }
                 let d = match delta {
                     winit::event::MouseScrollDelta::LineDelta(_, y) => -y,
                     winit::event::MouseScrollDelta::PixelDelta(p) => -(p.y as f32) / gfx::scale() / 60.0,
@@ -4391,6 +5582,10 @@ impl ApplicationHandler<UserEv> for App {
                         p.top = (p.top as i32 + (d * 3.0).round() as i32).clamp(0, max) as usize;
                     }
                     self.hover = self.hit_test();
+                    return;
+                }
+                if let Some(l) = self.licenses.as_mut() {
+                    l.scroll_by(d * 60.0);
                     return;
                 }
                 // 覆蓋層開著時滾輪不能穿過去捲底下的封面流（Python 版 v1.0.4 修過同一個）。
@@ -4407,6 +5602,17 @@ impl ApplicationHandler<UserEv> for App {
                     self.set_volume(cur + if d > 0.0 { -5 } else { 5 }, false);
                     return;
                 }
+                // 待播清單只吃停在它上面的滾輪，旁邊照樣翻封面
+                let (mx, my) = self.cursor;
+                let under = self.hub.open && self.hub.hit(mx, my).is_some();
+                if self.side_shown() && !under && self.hub.side_hit(mx, my).is_some() {
+                    self.hub.wheel_side(d);
+                    return;
+                }
+                if self.hub.open {
+                    self.hub.wheel(d);
+                    return;
+                }
                 // 歌詞頁：捲歌詞（以前會穿過去翻看不見的封面流）
                 if self.view == View::Now {
                     self.scroll_lyrics(d);
@@ -4416,6 +5622,9 @@ impl ApplicationHandler<UserEv> for App {
             }
             WindowEvent::Ime(ime) => self.on_ime(ime),
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            // Android 的返回鍵會另外走 `droid::Ev::Back`，這裡再收一次的話等於按了兩下
+            WindowEvent::KeyboardInput { event, .. }
+                if cfg!(target_os = "android") && event.logical_key == Key::Named(NamedKey::BrowserBack) => {}
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 let k = event.logical_key.clone();
                 self.on_key(el, &k);
@@ -4430,18 +5639,7 @@ impl ApplicationHandler<UserEv> for App {
                 }
                 // 影格上限。睡到下一格的時間點再畫 —— 空轉等待會把一整顆
                 // 核心吃掉，那比不限幀還糟。
-                if let Some(cap) = self.frame_gap(pace) {
-                    let target = Duration::from_secs_f32(cap);
-                    let spent = self.last.elapsed();
-                    if spent < target {
-                        // 閒置降幀時有輸入就提早醒；使用者設的更新率上限照睡滿
-                        if matches!(pace, Pace::Slow(_)) {
-                            nap_until_input(target - spent);
-                        } else {
-                            std::thread::sleep(target - spent);
-                        }
-                    }
-                }
+                self.wait_frame(pace);
                 // 啟動到第一幀。要量的是「使用者看到東西」的時間，
                 // 不是 main() 開始執行的時間，所以記在這裡。
                 if self.frames == 0 && !self.first_frame_reported {
@@ -4474,6 +5672,9 @@ impl ApplicationHandler<UserEv> for App {
                     let (a, d) = (t_d.duration_since(t_a), t_d.elapsed());
                     self.prof_cpu.0 += a;
                     self.prof_cpu.1 += d;
+                    if self.presented {
+                        self.prof_at.push(Instant::now());
+                    }
                     if a + d > Duration::from_millis(25) {
                         config::diag(&format!(
                             "慢幀 {:.1} ms：animate {:.1}、draw {:.1}、視圖 {:?}、轉場 {}",
@@ -4501,6 +5702,10 @@ impl ApplicationHandler<UserEv> for App {
                         ));
                         self.prof_cpu = (Duration::ZERO, Duration::ZERO);
                         self.prof_wait = Duration::ZERO;
+                        let hz = self.refresh.map_or(60.0, |(hz, _)| hz);
+                        if let Some(s) = pacing(&std::mem::take(&mut self.prof_at), hz) {
+                            config::diag(&s);
+                        }
                     }
                     self.frames = 0;
                     self.fps_at = Instant::now();
@@ -4543,12 +5748,18 @@ fn sort_library(library: &mut [spotify::Album], how: &str) {
 /// 收藏專輯＋播放清單，排好。兩份檔案分開存是跟 Python 版一樣的格式。
 fn load_library(paths: &config::Paths, sort: &str) -> Vec<spotify::Album> {
     let mut list: Vec<spotify::Album> = config::read_json(&paths.albums);
-    let lists: Vec<spotify::Album> = config::read_json(&paths.playlists);
+    let mut lists: Vec<spotify::Album> = config::read_json(&paths.playlists);
+    // 「已按讚的歌曲」是瀏覽開著才有的假清單，檔案裡不存名字（跟著介面語言）
+    lists.retain(|a| hub::on() || !a.is_liked_songs());
+    for a in lists.iter_mut().filter(|a| a.is_liked_songs()) {
+        a.name = tr("已按讚的歌曲").into();
+    }
     list.extend(lists);
     sort_library(&mut list, sort);
     list
 }
 
+#[cfg(not(target_os = "android"))]
 fn probe() -> anyhow::Result<()> {
     smtc::init_apartment();
     let mut now: Option<smtc::Track> = None;
@@ -4592,9 +5803,9 @@ fn probe() -> anyhow::Result<()> {
     println!("收藏快取       {} 張", lib.len());
 
     // Spotify 的新端點。**只讀**：不會改播放、不會動收藏
-    let mut sp = spotify::Spotify::new(&cfg, paths.tokens.clone());
+    let sp = spotify::Spotify::new(&cfg, paths.tokens.clone());
     if sp.logged_in() {
-        let missing = sp.tokens.missing_scopes();
+        let missing = sp.missing_scopes();
         println!("權杖缺的權限   {}", if missing.is_empty() { "沒有".to_string() } else { missing.join(" ") });
         if let Some(a) = lib.iter().find(|a| a.can_drill()) {
             let id = a.uri.rsplit(':').next().unwrap_or("");
@@ -4615,7 +5826,7 @@ fn probe() -> anyhow::Result<()> {
         if missing.iter().any(|s| s.starts_with("playlist-")) {
             println!("播放清單       略過（要先重新授權）");
         } else {
-            match sp.fetch_all_playlists() {
+            match sp.me().and_then(|me| sp.fetch_all_playlists(&me.0, &Default::default())) {
                 Ok(pl) => {
                     let own = pl.iter().filter(|p| p.own).count();
                     println!("播放清單       OK  {} 個，讀得到內容的 {own} 個", pl.len());
@@ -4669,6 +5880,7 @@ fn probe() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "android"))]
 fn main() -> anyhow::Result<()> {
     config::install_panic_log();
     let boot = Instant::now();
@@ -4721,19 +5933,61 @@ fn main() -> anyhow::Result<()> {
         // `VITRO_SCALE=1.5`：模擬 DPI 縮放。畫布大小是邏輯像素，存出來的圖是實體像素
         let k: f32 = std::env::var("VITRO_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
         gfx::set_scale(k);
+        // `VITRO_LANG=zh-CN`／`en`：換介面語言拍。沒給就是繁中，跟系統語言無關
+        apply_language(&std::env::var("VITRO_LANG").unwrap_or_else(|_| "zh-TW".into()), true);
         let (w, h) = ((w as f32 * gfx::scale()).round() as u32, (h as f32 * gfx::scale()).round() as u32);
         if scene.starts_with("pv") {
             return pv::shot::run(std::path::Path::new(&out), w, h, &scene);
         }
         return shot::run(std::path::Path::new(&out), w, h, &scene);
     }
+    run(boot, args, || Ok(EventLoop::<UserEv>::with_user_event().build()?))
+}
 
+/// Android 的進入點：NativeActivity 載入 libvitro.so 後在自己的執行緒叫這裡。
+/// 沒有命令列，資料夾換成 App 自己的，其餘跟電腦版走同一條 [`run`]
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+fn android_main(app: winit::platform::android::activity::AndroidApp) {
+    use winit::platform::android::EventLoopBuilderExtAndroid;
+    if let Some(p) = app.internal_data_path() {
+        droid::set_data_dir(p);
+    }
+    droid::set_activity(app.activity_as_ptr());
+    config::install_panic_log();
+    let r = run(Instant::now(), Vec::new(), move || {
+        Ok(EventLoop::<UserEv>::with_user_event().with_android_app(app).build()?)
+    });
+    if let Err(e) = r {
+        crate::warn!("結束：{e}");
+    }
+}
+
+/// 套用介面語言。簡中介面不做簡轉繁，不然整個介面和歌詞會被轉回繁體
+fn apply_language(setting: &str, traditional: bool) {
+    let lang = i18n::resolve(setting);
+    i18n::set(lang);
+    zh::set_mode(match lang {
+        i18n::Lang::ZhCn => zh::Mode::Simp,
+        _ if traditional => zh::Mode::Trad,
+        _ => zh::Mode::Keep,
+    });
+    text::refresh();
+}
+
+/// 讀設定、開事件迴圈、跑到結束。`make_el` 留到搶完單一實例才叫（已經有一份在跑就不用建）
+fn run(
+    boot: Instant,
+    args: Vec<String>,
+    make_el: impl FnOnce() -> anyhow::Result<EventLoop<UserEv>>,
+) -> anyhow::Result<()> {
     let paths = config::Paths::discover();
     let cfg = config::Config::load(&paths.config);
     theme::set_mode(theme::Appearance::parse(&cfg.appearance).resolve());
     text::set_font(&cfg.font_latin, &cfg.font_cjk, cfg.font_scale);
-    zh::set_enabled(cfg.lyrics_traditional);
+    apply_language(&cfg.language, cfg.lyrics_traditional);
     gfx::set_ui_zoom(cfg.ui_scale);
+    hub::set_on(cfg.browse);
     let library = load_library(&paths, &cfg.sort);
     // 剛被舊版（或 Python 版）更新叫起來：先等它們結束、刪掉 .old。
     // 要在搶單一實例的鎖之前 —— 舊版還握著那把鎖
@@ -4750,9 +6004,18 @@ fn main() -> anyhow::Result<()> {
     // 沒有 client_id 就一開始打開設定精靈 —— 不然第一次用的人不知道要去編 config.json
     let need_setup = !cfg.client_id_looks_valid();
 
-    let el = EventLoop::<UserEv>::with_user_event().build()?;
+    let el = make_el()?;
     let proxy = el.create_proxy();
     let tray_proxy = el.create_proxy();
+    #[cfg(target_os = "android")]
+    {
+        let p = std::sync::Mutex::new(el.create_proxy());
+        droid::on_event(move |e| {
+            if let Ok(p) = p.lock() {
+                let _ = p.send_event(UserEv::Droid(e));
+            }
+        });
+    }
     instance::listen(move || {
         let _ = proxy.send_event(UserEv::Activate);
     });
@@ -4768,6 +6031,7 @@ fn main() -> anyhow::Result<()> {
         albums_rev: 0,
         positioned: false,
         user_touched: false,
+        flow_moved: None,
         ghost: None,
         ghost_at: 0,
         fake: Vec::new(),
@@ -4795,7 +6059,10 @@ fn main() -> anyhow::Result<()> {
         ghost_pulse: None,
         bg_flow: BgFade::default(),
         bg_now: BgFade::default(),
-        accent: AccentFade::default(),
+        bg_hues: CoverFade::new(),
+        flow_t: 0.0,
+        flow_v: 1.0,
+        accent: CoverFade::new(),
         swap: None,
         trans: None,
         ktv_idx: -2,
@@ -4834,6 +6101,7 @@ fn main() -> anyhow::Result<()> {
         windowed: None,
         chrome: 1.0,
         pv_mix: anim::Tween::new(0.0, pv::MIX_S, anim::EASE),
+        fold_t: anim::Tween::new(0.0, theme::dur::LEFT_FOLD, anim::EASE),
         pv_want: false,
         pv_track: (String::new(), Instant::now()),
         pv_carry: false,
@@ -4862,6 +6130,13 @@ fn main() -> anyhow::Result<()> {
         search: None,
         search_keep: None,
         picker: None,
+        hub: Default::default(),
+        hub_t: anim::Tween::new(0.0, theme::dur::PANEL_IN, anim::VIEW),
+        side_t: anim::Tween::new(0.0, theme::dur::PANEL_IN, anim::VIEW),
+        hub_fit: Default::default(),
+        hub_liked: Default::default(),
+        hub_ime: false,
+        hub_bar: true,
         caret_t: now,
         settings_sel: 0,
         devices_open: false,
@@ -4871,6 +6146,7 @@ fn main() -> anyhow::Result<()> {
         no_device_seen: 0,
         help_open: false,
         about_open: false,
+        licenses: None,
         about_confirm: false,
         notes_open: false,
         toast: None,
@@ -4878,6 +6154,8 @@ fn main() -> anyhow::Result<()> {
         mods: Default::default(),
         lyrics_wait: None,
         last: now,
+        due: None,
+        vsync: Default::default(),
         presented: false,
         fps_cap: args
             .iter()
@@ -4893,10 +6171,12 @@ fn main() -> anyhow::Result<()> {
         fps_at: now,
         prof_cpu: (Duration::ZERO, Duration::ZERO),
         prof_wait: Duration::ZERO,
+        prof_at: Vec::new(),
+        touch: None,
     };
     // 走 poller 那條：畫面開始跑才取走、才開始計時，視窗還沒出來就不會先過期
     if config::CONFIG_BAD.load(std::sync::atomic::Ordering::Relaxed) {
-        app.player.shared.toast("設定檔讀不進來，已改用預設值；原檔在 config.json.bad");
+        app.player.shared.toast(tr("設定檔讀不進來，已改用預設值；原檔在 config.json.bad"));
     }
     // 換了新版第一次啟動：彈這一版的更新內容。第一次安裝（正在跑設定精靈）沒有「更新了什麼」可講，
     // 直接記成看過，之後升級才會彈
@@ -4914,8 +6194,15 @@ fn main() -> anyhow::Result<()> {
 }
 
 /// 閒置降幀時睡到下一格，但有新的鍵盤、滑鼠輸入就提早醒。整段 `sleep` 的話，
-/// 停播降到 10 fps 時滑鼠一動要等這格睡完（最多 100 ms）事件才派得出去
-fn nap_until_input(d: Duration) {
+/// 停播降到 10 fps 時滑鼠一動要等這格睡完（最多 100 ms）事件才派得出去。回傳是不是被輸入叫醒的
+#[cfg(target_os = "android")]
+fn nap_until_input(d: Duration) -> bool {
+    std::thread::sleep(d);
+    false
+}
+
+#[cfg(not(target_os = "android"))]
+fn nap_until_input(d: Duration) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{MsgWaitForMultipleObjectsEx, QS_INPUT};
     // 等輸入那段的逾時只到毫秒、計時器解析度可能只有 15.6 ms，所以提早 20 ms 收手，
     // 剩下的照原本用 sleep 睡，影格間距跟以前一樣
@@ -4926,12 +6213,43 @@ fn nap_until_input(d: Duration) {
         // 不帶 MWMO_INPUTAVAILABLE：只有「新來的」輸入才叫醒。沒有要等的物件時回 0 就是有輸入，逾時回 WAIT_TIMEOUT
         let r = unsafe { MsgWaitForMultipleObjectsEx(None, ms, QS_INPUT, Default::default()) };
         if r.0 == 0 {
-            return;
+            return true;
         }
     }
     if let Some(left) = d.checked_sub(start.elapsed()) {
         std::thread::sleep(left);
     }
+    false
+}
+
+/// 有限幀時這一幀該在什麼時候開始：上一幀的預定時刻加一格。
+/// 落後超過一格（剛從停畫醒來、卡了一下）就從 `now` 重新起算，不補畫
+fn next_due(prev: Option<Instant>, last: Instant, step: Duration, now: Instant) -> Instant {
+    let due = prev.unwrap_or(last) + step;
+    if now.saturating_duration_since(due) > step { now } else { due }
+}
+
+/// 影格間隔的統計（`VITRO_PROF` 用）。一幀在螢幕上停幾格才是眼睛看到的順不順：
+/// 平均幀率一樣，偶爾多停一格就是抖一下
+fn pacing(at: &[Instant], hz: f32) -> Option<String> {
+    let t0 = *at.first()?;
+    if at.len() < 10 {
+        return None;
+    }
+    let mut iv: Vec<f32> = at.windows(2).map(|w| w[1].duration_since(w[0]).as_secs_f32() * 1e3).collect();
+    let slot = |t: &Instant| (t.duration_since(t0).as_secs_f64() * hz as f64 + 0.5).floor() as i64;
+    let held: Vec<i64> = at.windows(2).map(|w| slot(&w[1]) - slot(&w[0])).collect();
+    let mut count = std::collections::BTreeMap::new();
+    for h in &held {
+        *count.entry(*h).or_insert(0usize) += 1;
+    }
+    let usual = count.values().max().copied().unwrap_or(0);
+    iv.sort_by(f32::total_cmp);
+    let q = |p: f32| iv[((iv.len() - 1) as f32 * p) as usize];
+    Some(format!(
+        "  間隔 中位 {:.2}、p99 {:.2}、最長 {:.2} ms；停留格數（{hz:.0} Hz）{count:?}，不一致 {:.1}%",
+        q(0.5), q(0.99), q(1.0), (held.len() - usual) as f32 * 100.0 / held.len() as f32,
+    ))
 }
 
 /// 接回父行程的主控台。debug 版本來就是主控台程式，呼叫了也沒事（已經有就會失敗，忽略）。
@@ -4939,6 +6257,7 @@ fn nap_until_input(d: Duration) {
 /// **stdout 已經接到東西（`> 檔案`、管線）就不要動它。** 無條件 AttachConsole 的話，
 /// 用 cmd 重導到檔案時輸出會整個不見 —— 實測過。只有 handle 是空的（直接在主控台裡
 /// 打指令）才接，而且接上之後 GUI 程式的標準 handle 不會自己指過去，要自己開 `CONOUT$`。
+#[cfg(not(target_os = "android"))]
 fn attach_parent_console() {
     use windows::Win32::Foundation::GENERIC_WRITE;
     use windows::Win32::Storage::FileSystem::{
@@ -4981,10 +6300,11 @@ fn window_icon() -> Option<winit::window::Icon> {
 
 /// 第三方授權全文是編進 exe 的（單一執行檔，旁邊沒有別的檔案）。
 /// 要看的時候寫到暫存資料夾，交給預設的文字編輯器開 —— 兩千多行，記事本比自己做捲動清單好讀。
+/// 手機版在 App 內看（[`scene_licenses`]）
+#[cfg(not(target_os = "android"))]
 fn open_licenses() -> std::io::Result<()> {
-    const TEXT: &str = include_str!("../assets/THIRD-PARTY-LICENSES.txt");
     let p = std::env::temp_dir().join("VitroDeck-THIRD-PARTY-LICENSES.txt");
-    std::fs::write(&p, TEXT)?;
+    std::fs::write(&p, scene_licenses::TEXT)?;
     oauth::open_in_browser(&p.display().to_string())
 }
 
@@ -4998,6 +6318,38 @@ mod tests {
 
     fn pl(name: &str, order: u32) -> spotify::Album {
         spotify::Album { name: name.into(), kind: "playlist".into(), order: Some(order), ..Default::default() }
+    }
+
+    #[test]
+    fn 封面顏色第一次直接到位_之後從現在的樣子淡過去() {
+        let mut f = super::CoverFade::<1, 1>::new();
+        assert!(f.want("a") && !f.want("a"), "一秒內不重試");
+        f.aim("a", Some([[1.0]]), None);
+        assert_eq!(f.current([[0.0]]), Some([[1.0]]));
+        assert!(!f.want("a"), "取過就不再取");
+        // 換成沒有顏色：途中往 none 淡，淡完交回 None
+        f.aim("b", None, Some([[1.0]]));
+        let v = f.current([[0.0]]).unwrap()[0][0];
+        assert!(v > 0.5 && v <= 1.0, "{v}");
+        f.t0 = f.t0.map(|t| t - std::time::Duration::from_secs(2));
+        assert_eq!(f.current([[0.0]]), None);
+    }
+
+    #[test]
+    fn 限幀的節拍不會越睡越慢() {
+        let (t0, step) = (Instant::now(), Duration::from_millis(10));
+        // 每次都晚醒 1 ms：預定時刻照樣一格一格往前，不跟著往後漂
+        let mut due = t0;
+        for i in 1..=100u32 {
+            let woke = due + Duration::from_millis(1);
+            due = next_due(Some(due), woke, step, woke);
+            assert_eq!(due, t0 + step * i);
+        }
+        // 卡很久之後從現在起算，不會連畫好幾幀去追
+        let late = due + Duration::from_millis(500);
+        assert_eq!(next_due(Some(due), due, step, late), late);
+        // 剛開始限幀時從上一幀起算
+        assert_eq!(next_due(None, t0, step, t0), t0 + step);
     }
 
     #[test]

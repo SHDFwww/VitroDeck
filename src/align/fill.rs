@@ -77,7 +77,7 @@ impl Rec {
             self.sum = 0.0;
             self.count = 0;
         }
-        for f in stereo.chunks_exact(2) {
+        for f in stereo.as_chunks::<2>().0 {
             self.sum += (f[0] + f[1]) / 2.0;
             self.count += 1;
             if self.count == 3 {

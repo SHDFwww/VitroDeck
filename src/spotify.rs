@@ -8,15 +8,19 @@
 //! Web API 有配額，而且**爆掉是完全靜默的**（被鎖數小時），所以
 //! 播放狀態優先走 SMTC，這裡只負責 SMTC 給不了的事。
 
+use crate::i18n::{tr, trf};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use crate::catalog::{album_of, all_pages, playlist_of};
 use crate::config::{self, Config, Tokens};
+use crate::sync::lock;
 
 const API: &str = "https://api.spotify.com/v1";
 const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
@@ -38,13 +42,13 @@ pub enum ApiError {
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ApiError::NotAuthed => write!(f, "尚未授權"),
+            ApiError::NotAuthed => f.write_str(tr("尚未授權")),
             ApiError::RateLimited { until } => {
-                write!(f, "被限流，{:.0} 秒後才能再試", until - config::now_secs())
+                f.write_str(&trf("被限流，{0} 秒後才能再試", &[&format!("{:.0}", until - config::now_secs())]))
             }
             ApiError::Status(c) => write!(f, "HTTP {c}"),
-            ApiError::Net(e) => write!(f, "連線失敗：{e}"),
-            ApiError::NotReadable => write!(f, "Spotify 不開放讀取這個播放清單的內容"),
+            ApiError::Net(e) => f.write_str(&trf("連線失敗：{0}", &[e])),
+            ApiError::NotReadable => f.write_str(tr("Spotify 不開放讀取這個播放清單的內容")),
         }
     }
 }
@@ -56,7 +60,7 @@ impl std::error::Error for ApiError {}
 ///
 /// 封面流上的每一格都是這個：收藏的專輯、播放清單，以及展開之後的曲目
 /// （`kind` 區分）。Python 版也是同一種 dict 混著放。
-#[derive(Debug, Clone, Default, serde::Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, Deserialize)]
 #[serde(default)]
 pub struct Album {
     pub id: String,
@@ -71,11 +75,14 @@ pub struct Album {
     /// 300px，側面封面用這張就夠
     pub art_sm: String,
     pub tracks: u32,
-    /// album / playlist / track。舊版 Rust 寫的快取沒有這欄，空字串當專輯
+    /// album / playlist / track；瀏覽面板還有 artist。舊版 Rust 寫的快取沒有這欄，空字串當專輯
     pub kind: String,
     /// 播放清單：自己建立或共同編輯的才讀得到內容、才能展開
     #[serde(skip_serializing_if = "is_false")]
     pub own: bool,
+    /// 播放清單：自己建的或開放共同編輯的，可以加歌、改名
+    #[serde(skip_serializing_if = "is_false")]
+    pub edit: bool,
     /// 播放清單在 Spotify 裡的順序。「加入時間」「年份」排序時清單排最前面，彼此照這個
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order: Option<u32>,
@@ -90,6 +97,9 @@ pub struct Album {
     pub duration: i64,
     #[serde(skip_serializing_if = "is_false")]
     pub is_local: bool,
+    /// 第一位演出者的 id（專輯也有）。從歌跳到歌手用
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub artist_id: String,
     /// 在專輯／清單裡的位置。清單會跳過 episode，所以跟陣列索引不一定一樣，播放時要用這個
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pos: Option<u32>,
@@ -112,6 +122,15 @@ impl Album {
         self.kind == "track"
     }
 
+    pub fn is_artist(&self) -> bool {
+        self.kind == "artist"
+    }
+
+    /// 「已按讚的歌曲」。在 Spotify 那邊不是播放清單，讀內容與播放都要另外處理
+    pub fn is_liked_songs(&self) -> bool {
+        is_liked_songs(&self.uri)
+    }
+
     /// 按下去會不會展開成曲目。專輯與自己的清單會；追蹤的清單直接播
     /// （讀不到內容）；幽靈專輯若沒對應到 Spotify（`smtc:album:…`）也只能直接播。
     pub fn can_drill(&self) -> bool {
@@ -128,19 +147,23 @@ impl Album {
         } else if self.is_playlist() {
             // 追蹤的清單 Spotify 不給內容，連首數都沒有
             if self.own {
-                vec![self.artist.clone(), format!("{} 首", self.tracks), "播放清單".into()]
+                vec![self.artist.clone(), trf("{0} 首", &[&self.tracks]), tr("播放清單").into()]
             } else {
-                vec![self.artist.clone(), "追蹤的清單".into()]
+                vec![self.artist.clone(), tr("追蹤的清單").into()]
             }
         } else {
             let mut v = vec![self.artist.clone(), self.year.clone()];
             if self.tracks > 0 {
-                v.push(format!("{} 首", self.tracks));
+                v.push(trf("{0} 首", &[&self.tracks]));
             }
             v
         };
         parts.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("  ·  ")
     }
+}
+
+pub fn is_liked_songs(uri: &str) -> bool {
+    uri.starts_with("spotify:user:") && uri.ends_with(":collection")
 }
 
 /// Spotify Connect 的一個播放裝置（`/me/player/devices`）。
@@ -155,77 +178,142 @@ pub struct Device {
     pub is_active: bool,
 }
 
+/// 播放控制與讀資料在兩條執行緒上（`player.rs`、`webjobs.rs`），各拿一份複本；
+/// 權杖與限流時間共用同一份 [`Auth`]，不會各自刷新權杖、各自撞配額。
+#[derive(Clone)]
 pub struct Spotify {
     http: reqwest::blocking::Client,
-    tokens_path: PathBuf,
-    pub tokens: Tokens,
-    client_id: String,
+    auth: Arc<Auth>,
     redirect_uri: String,
+    /// 每個 Web API 請求記一行（時間 方法 路徑 狀態），事後查是哪條路徑在燒配額
+    log_path: PathBuf,
+    /// 短暫塞車（429、5 秒內）要不要原地等完再試一次，見 [`Spotify::impatient`]
+    patient: bool,
+    api: String,
+    token_url: String,
+}
+
+struct Auth {
+    tokens_path: PathBuf,
+    /// 只在存取數值時短暫握著，**不可以握著它發請求**：poller 每一輪都要讀
+    state: Mutex<AuthState>,
+    /// 同時只有一條執行緒在換權杖。後到的等它換完直接用新的
+    renewing: Mutex<()>,
+}
+
+struct AuthState {
+    tokens: Tokens,
+    client_id: String,
     /// Spotify 對開發者模式的 app 有配額。被擋到什麼時候（絕對時間），
     /// 在這之前直接不發請求 —— 硬打只會讓情況更糟。
     rate_limit_until: f64,
-    /// token 續期失敗後，在這之前不再重試。poller 每 500ms 就會問一次 token，
-    /// 沒有冷卻的話 refresh_token 失效時會一秒打兩次 token 端點。
+    /// token 續期失敗後，在這之前不再重試。沒有冷卻的話
+    /// refresh_token 失效時會一直打 token 端點。
     refresh_retry_at: f64,
-    /// 每個 Web API 請求記一行（時間 方法 路徑 狀態），事後查是哪條路徑在燒配額
-    log_path: PathBuf,
     /// state -> code_verifier。授權分頁可能開好幾個，所以要記得哪個是哪個。
     pending: HashMap<String, String>,
+    /// 登出過幾次，見 [`Spotify::session`]
+    session: u64,
 }
 
 impl Spotify {
     pub fn new(cfg: &Config, tokens_path: PathBuf) -> Self {
-        let http = reqwest::blocking::Client::builder()
+        let http = crate::config::http()
             .user_agent(config::user_agent())
             .timeout(std::time::Duration::from_secs(15))
             .build()
             .expect("reqwest client 建不起來");
         Self {
-            tokens: config::read_json(&tokens_path),
             http,
             log_path: tokens_path.with_file_name("api_log.txt"),
-            tokens_path,
-            client_id: cfg.client_id.clone(),
             redirect_uri: cfg.redirect_uri(),
-            rate_limit_until: 0.0,
-            refresh_retry_at: 0.0,
-            pending: HashMap::new(),
+            patient: true,
+            api: API.into(),
+            token_url: TOKEN_URL.into(),
+            auth: Arc::new(Auth {
+                state: Mutex::new(AuthState {
+                    tokens: config::read_json(&tokens_path),
+                    client_id: cfg.client_id.clone(),
+                    rate_limit_until: 0.0,
+                    refresh_retry_at: 0.0,
+                    pending: HashMap::new(),
+                    session: 0,
+                }),
+                tokens_path,
+                renewing: Mutex::new(()),
+            }),
         }
     }
 
-    pub fn set_client_id(&mut self, id: &str) {
-        self.client_id = id.to_string();
+    /// 測試用：改連本機的假伺服器
+    #[cfg(test)]
+    pub fn at(mut self, base: &str) -> Self {
+        self.api = base.into();
+        self.token_url = format!("{base}/token");
+        self
+    }
+
+    /// 共用同一份權杖，但塞車時不原地等的複本。給播放控制那條執行緒用：
+    /// 等的那幾秒裡，後面按的鍵全部沒反應
+    pub fn impatient(&self) -> Self {
+        Self { patient: false, ..self.clone() }
+    }
+
+    pub fn set_client_id(&self, id: &str) {
+        lock(&self.auth.state).client_id = id.to_string();
     }
 
     pub fn rate_limited_until(&self) -> f64 {
-        self.rate_limit_until
+        lock(&self.auth.state).rate_limit_until
     }
 
     pub fn logged_in(&self) -> bool {
-        !self.tokens.refresh_token.is_empty()
+        !lock(&self.auth.state).tokens.refresh_token.is_empty()
     }
 
-    pub fn logout(&mut self) {
-        self.tokens = Tokens::default();
-        let _ = std::fs::remove_file(&self.tokens_path);
+    pub fn missing_scopes(&self) -> Vec<&'static str> {
+        lock(&self.auth.state).tokens.missing_scopes()
+    }
+
+    /// 這些權限（空白隔開）都拿到了沒
+    pub fn granted(&self, scopes: &str) -> bool {
+        let st = lock(&self.auth.state);
+        !st.tokens.refresh_token.is_empty() && st.tokens.missing(scopes).is_empty()
+    }
+
+    /// 登出一次就加一。送出工作時記下，結果回來時對不上就代表中間登出過
+    pub fn session(&self) -> u64 {
+        lock(&self.auth.state).session
+    }
+
+    pub fn logout(&self) {
+        let mut st = lock(&self.auth.state);
+        st.tokens = Tokens::default();
+        st.session += 1;
+        // 握著鎖刪：剛好有人換到新權杖的話，不會在刪完之後又寫回來
+        let _ = std::fs::remove_file(&self.auth.tokens_path);
     }
 
     // ---------------------------- OAuth ----------------------------
 
-    pub fn build_auth_url(&mut self) -> String {
+    pub fn build_auth_url(&self) -> String {
         let verifier = B64.encode(random_bytes(48));
         let challenge = B64.encode(Sha256::digest(verifier.as_bytes()));
         let state = B64.encode(random_bytes(16));
-        self.pending.insert(state.clone(), verifier);
+        let client_id = {
+            let mut st = lock(&self.auth.state);
+            st.pending.insert(state.clone(), verifier);
+            st.client_id.clone()
+        };
 
         let q = [
-            ("client_id", self.client_id.as_str()),
+            ("client_id", client_id.as_str()),
             ("response_type", "code"),
             ("redirect_uri", self.redirect_uri.as_str()),
             ("code_challenge_method", "S256"),
             ("code_challenge", challenge.as_str()),
             ("state", state.as_str()),
-            ("scope", config::SCOPES),
+            ("scope", &format!("{} {}", config::SCOPES, config::SCOPES_HUB)),
         ]
         .iter()
         .map(|(k, v)| format!("{k}={}", urlencoding::encode(v)))
@@ -234,96 +322,102 @@ impl Spotify {
         format!("{AUTH_URL}?{q}")
     }
 
-    pub fn exchange_code(&mut self, code: &str, state: &str) -> anyhow::Result<()> {
-        let verifier = self
-            .pending
-            .remove(state)
-            .ok_or_else(|| anyhow::anyhow!("state 對不上，可能是舊的授權分頁，請重新登入"))?;
+    pub fn exchange_code(&self, code: &str, state: &str) -> anyhow::Result<()> {
+        let (verifier, client_id) = {
+            let mut st = lock(&self.auth.state);
+            (st.pending.remove(state), st.client_id.clone())
+        };
+        let verifier =
+            verifier.ok_or_else(|| anyhow::anyhow!(tr("state 對不上，可能是舊的授權分頁，請重新登入")))?;
         let resp = self
             .http
-            .post(TOKEN_URL)
+            .post(&self.token_url)
             .form(&[
                 ("grant_type", "authorization_code"),
                 ("code", code),
                 ("redirect_uri", self.redirect_uri.as_str()),
-                ("client_id", self.client_id.as_str()),
+                ("client_id", client_id.as_str()),
                 ("code_verifier", verifier.as_str()),
             ])
             .send()?;
         if !resp.status().is_success() {
-            anyhow::bail!("換 token 失敗：HTTP {} {}", resp.status().as_u16(), resp.text()?);
+            let code = resp.status().as_u16();
+            anyhow::bail!(trf("換 token 失敗：HTTP {0} {1}", &[&code, &resp.text()?]));
         }
         let body: TokenResponse = resp.json()?;
-        self.store_tokens(body, None);
+        self.store_tokens(&mut lock(&self.auth.state), body);
         Ok(())
     }
 
-    pub fn refresh(&mut self) -> bool {
-        if self.tokens.refresh_token.is_empty() {
-            return false;
-        }
-        let old = self.tokens.refresh_token.clone();
-        let Ok(resp) = self
+    /// 換一把新的權杖。`seen` 是已經不能用的那把：等到輪到自己時若已經換過了，直接用新的
+    fn renew(&self, seen: &str) -> bool {
+        let _one = lock(&self.auth.renewing);
+        let (old, client_id) = {
+            let st = lock(&self.auth.state);
+            if st.tokens.access_token != seen {
+                return !st.tokens.access_token.is_empty();
+            }
+            if st.tokens.refresh_token.is_empty() || config::now_secs() < st.refresh_retry_at {
+                return false;
+            }
+            (st.tokens.refresh_token.clone(), st.client_id.clone())
+        };
+        let got = self
             .http
-            .post(TOKEN_URL)
+            .post(&self.token_url)
             .form(&[
                 ("grant_type", "refresh_token"),
                 ("refresh_token", old.as_str()),
-                ("client_id", self.client_id.as_str()),
+                ("client_id", client_id.as_str()),
             ])
             .send()
-        else {
+            .ok()
+            .filter(|r| r.status().is_success())
+            .and_then(|r| r.json::<TokenResponse>().ok());
+        let mut st = lock(&self.auth.state);
+        // 等回應的時候登出或重新登入了：這把是舊帳號的，不能存
+        if st.tokens.refresh_token != old {
+            return false;
+        }
+        let Some(body) = got else {
+            st.refresh_retry_at = config::now_secs() + 60.0;
             return false;
         };
-        if !resp.status().is_success() {
-            return false;
-        }
-        match resp.json::<TokenResponse>() {
-            Ok(body) => {
-                self.store_tokens(body, Some(old));
-                true
-            }
-            Err(_) => false,
-        }
+        self.store_tokens(&mut st, body);
+        true
     }
 
-    fn store_tokens(&mut self, body: TokenResponse, keep_refresh: Option<String>) {
-        self.tokens.access_token = body.access_token;
+    fn store_tokens(&self, st: &mut AuthState, body: TokenResponse) {
+        st.tokens.access_token = body.access_token;
         // 續期回應不一定帶新的 refresh_token，沒有就沿用舊的。
         if let Some(rt) = body.refresh_token.filter(|s| !s.is_empty()) {
-            self.tokens.refresh_token = rt;
-        } else if let Some(old) = keep_refresh {
-            self.tokens.refresh_token = old;
+            st.tokens.refresh_token = rt;
         }
         // 提早 60 秒到期，免得剛好卡在邊界上發出去一個過期請求。
-        self.tokens.expires_at = config::now_secs() + body.expires_in.unwrap_or(3600) as f64 - 60.0;
+        st.tokens.expires_at = config::now_secs() + body.expires_in.unwrap_or(3600) as f64 - 60.0;
         // 續期回應沒帶 scope 就留著原本的（Python 版是 dict.update，行為相同）
         if body.scope.is_some() {
-            self.tokens.scope = body.scope;
+            st.tokens.scope = body.scope;
         }
-        let _ = config::write_json(&self.tokens_path, &self.tokens);
+        st.refresh_retry_at = 0.0;
+        let _ = config::write_json(&self.auth.tokens_path, &st.tokens);
     }
 
-    fn access_token(&mut self) -> Option<String> {
-        if self.tokens.access_token.is_empty() {
-            return None;
-        }
-        if !self.tokens.valid_now() {
-            if config::now_secs() < self.refresh_retry_at {
-                return None;
+    fn access_token(&self) -> Option<String> {
+        let now = {
+            let st = lock(&self.auth.state);
+            if st.tokens.access_token.is_empty() || st.tokens.valid_now() {
+                return Some(st.tokens.access_token.clone()).filter(|t| !t.is_empty());
             }
-            if !self.refresh() {
-                self.refresh_retry_at = config::now_secs() + 60.0;
-                return None;
-            }
-        }
-        Some(self.tokens.access_token.clone())
+            st.tokens.access_token.clone()
+        };
+        self.renew(&now).then(|| lock(&self.auth.state).tokens.access_token.clone()).filter(|t| !t.is_empty())
     }
 
     // ---------------------------- 請求 ----------------------------
 
     pub fn api(
-        &mut self,
+        &self,
         method: reqwest::Method,
         path: &str,
         query: &[(&str, String)],
@@ -333,21 +427,22 @@ impl Spotify {
     }
 
     fn api_inner(
-        &mut self,
+        &self,
         method: reqwest::Method,
         path: &str,
         query: &[(&str, String)],
         body: Option<serde_json::Value>,
         retry: bool,
     ) -> Result<Option<serde_json::Value>, ApiError> {
-        if config::now_secs() < self.rate_limit_until {
-            return Err(ApiError::RateLimited { until: self.rate_limit_until });
+        let until = self.rate_limited_until();
+        if config::now_secs() < until {
+            return Err(ApiError::RateLimited { until });
         }
         let token = self.access_token().ok_or(ApiError::NotAuthed)?;
 
         let mut req = self
             .http
-            .request(method.clone(), format!("{API}{path}"))
+            .request(method.clone(), format!("{}{path}", self.api))
             .bearer_auth(&token);
         if !query.is_empty() {
             req = req.query(query);
@@ -371,7 +466,7 @@ impl Spotify {
         }
 
         if status == 401 && retry {
-            return if self.refresh() {
+            return if self.renew(&token) {
                 self.api_inner(method, path, query, body, false)
             } else {
                 Err(ApiError::NotAuthed)
@@ -385,14 +480,16 @@ impl Spotify {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(5);
             // 短暫的塞車就地重試一次；配額爆掉時 Retry-After 可能是好幾小時，
-            // 那種絕對不能 sleep（會把輪詢執行緒鎖死），改成記下解除時間，
+            // 那種絕對不能 sleep（會把執行緒鎖死），改成記下解除時間，
             // 在那之前所有請求直接不發。
-            if wait <= 5 && retry {
+            if wait <= 5 && retry && self.patient {
                 std::thread::sleep(std::time::Duration::from_secs(wait + 1));
                 return self.api_inner(method, path, query, body, false);
             }
-            self.rate_limit_until = config::now_secs() + wait as f64;
-            return Err(ApiError::RateLimited { until: self.rate_limit_until });
+            let mut st = lock(&self.auth.state);
+            // 兩條執行緒可能先後撞到，留比較晚的那個
+            st.rate_limit_until = st.rate_limit_until.max(config::now_secs() + wait as f64);
+            return Err(ApiError::RateLimited { until: st.rate_limit_until });
         }
         if status == 204 {
             return Ok(None);
@@ -418,13 +515,13 @@ impl Spotify {
         }
     }
 
-    pub fn get(&mut self, path: &str, query: &[(&str, String)]) -> Result<Option<serde_json::Value>, ApiError> {
+    pub fn get(&self, path: &str, query: &[(&str, String)]) -> Result<Option<serde_json::Value>, ApiError> {
         self.api(reqwest::Method::GET, path, query, None)
     }
 
     /// 可以接手播放的裝置。空的代表 Spotify 一個都沒在線上 ——
     /// 手機或桌面版至少要開著、播過一下，才會出現在這裡。
-    pub fn devices(&mut self) -> Result<Vec<Device>, ApiError> {
+    pub fn devices(&self) -> Result<Vec<Device>, ApiError> {
         #[derive(Deserialize, Default)]
         #[serde(default)]
         struct Resp {
@@ -435,7 +532,7 @@ impl Spotify {
     }
 
     /// 把播放轉到另一個裝置，並且接著播（`play: true`，跟 Python 版一樣）。
-    pub fn transfer(&mut self, device_id: &str) -> Result<(), ApiError> {
+    pub fn transfer(&self, device_id: &str) -> Result<(), ApiError> {
         self.api(
             reqwest::Method::PUT,
             "/me/player",
@@ -447,7 +544,7 @@ impl Spotify {
 
     /// 抓完整收藏專輯清單，只留畫面用得到的欄位。
     pub fn fetch_all_albums(
-        &mut self,
+        &self,
         mut on_progress: impl FnMut(usize, usize),
     ) -> Result<Vec<Album>, ApiError> {
         let mut out = Vec::new();
@@ -459,34 +556,7 @@ impl Spotify {
             let items = page["items"].as_array().cloned().unwrap_or_default();
             let total = page["total"].as_u64().unwrap_or(0) as usize;
             for it in &items {
-                let a = &it["album"];
-                // images 依序是 640 / 300 / 64。
-                let imgs: Vec<&str> = a["images"]
-                    .as_array()
-                    .map(|v| v.iter().filter_map(|i| i["url"].as_str()).collect())
-                    .unwrap_or_default();
-                let art = imgs.first().copied().unwrap_or("");
-                out.push(Album {
-                    id: a["id"].as_str().unwrap_or_default().to_string(),
-                    uri: a["uri"].as_str().unwrap_or_default().to_string(),
-                    name: a["name"].as_str().unwrap_or_default().to_string(),
-                    artist: a["artists"]
-                        .as_array()
-                        .map(|v| {
-                            v.iter()
-                                .filter_map(|x| x["name"].as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        })
-                        .unwrap_or_default(),
-                    year: a["release_date"].as_str().unwrap_or_default().chars().take(4).collect(),
-                    added: it["added_at"].as_str().unwrap_or_default().to_string(),
-                    art: art.to_string(),
-                    art_sm: imgs.get(1).copied().unwrap_or(art).to_string(),
-                    tracks: a["total_tracks"].as_u64().unwrap_or(0) as u32,
-                    kind: "album".into(),
-                    ..Default::default()
-                });
+                out.push(Album { added: str_of(&it["added_at"]), ..album_of(&it["album"]) });
             }
             on_progress(out.len(), total);
             if items.len() < 50 {
@@ -501,9 +571,10 @@ impl Spotify {
     ///
     /// 2026-02 起開發者模式只讀得到「自己建立或共同編輯」的清單內容，
     /// 追蹤的清單只有封面與名稱、讀不到曲目 —— `own` 標記哪些能展開。
-    pub fn fetch_all_playlists(&mut self) -> Result<Vec<Album>, ApiError> {
-        let me = self.get("/me", &[])?.unwrap_or_default();
-        let my_id = me["id"].as_str().unwrap_or("").to_string();
+    /// 2026-12 放寬成別的使用者的清單也讀得到，但官方編輯的還是不行，所以照樣要試。
+    ///
+    /// `known` 是上次已經知道讀不讀得到的（id），不用再試一次。`me` 是自己的 id
+    pub fn fetch_all_playlists(&self, me: &str, known: &HashMap<String, bool>) -> Result<Vec<Album>, ApiError> {
         let mut out = Vec::new();
         let mut offset = 0usize;
         loop {
@@ -516,35 +587,15 @@ impl Spotify {
                 if pl.is_null() {
                     continue;
                 }
-                let owner = &pl["owner"];
-                // 新欄位是 items，舊的叫 tracks；非自己的清單兩個都可能不存在
-                let cnt = pl["items"]["total"].as_u64().or_else(|| pl["tracks"]["total"].as_u64());
-                let (art, art_sm) = images(&pl["images"]);
-                let owner_id = owner["id"].as_str().unwrap_or("");
-                let id = str_of(&pl["id"]);
+                let a = playlist_of(pl, me);
                 // 用邀請連結加入的協作者，API 照樣回 collaborative=false，
                 // 也沒有別的欄位分得出來 —— 別人的清單只能實際讀一次試試
-                let own = (!my_id.is_empty() && owner_id == my_id)
-                    || pl["collaborative"].as_bool().unwrap_or(false)
-                    || self.playlist_readable(&id)?;
-                let n = out.len() as u32;
-                out.push(Album {
-                    id,
-                    uri: str_of(&pl["uri"]),
-                    name: str_of(&pl["name"]),
-                    artist: owner["display_name"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(owner_id)
-                        .to_string(),
-                    art,
-                    art_sm,
-                    tracks: cnt.unwrap_or(0) as u32,
-                    kind: "playlist".into(),
-                    order: Some(n),
-                    own,
-                    ..Default::default()
-                });
+                let own = a.edit
+                    || match known.get(&a.id) {
+                        Some(k) => *k,
+                        None => self.playlist_readable(&a.id)?,
+                    };
+                out.push(Album { order: Some(out.len() as u32), own, ..a });
             }
             offset += items.len();
             if items.is_empty() || offset as u64 >= page["total"].as_u64().unwrap_or(0) {
@@ -556,7 +607,7 @@ impl Spotify {
 
     /// 別人的清單讀不讀得到內容。被拒（403／404）就是讀不到；
     /// 限流與斷線往上丟，別因為一時抓不到就把清單標成不能展開。
-    fn playlist_readable(&mut self, pid: &str) -> Result<bool, ApiError> {
+    fn playlist_readable(&self, pid: &str) -> Result<bool, ApiError> {
         match self.get(&format!("/playlists/{pid}/items"), &[("limit", "1".into())]) {
             Ok(v) => Ok(v.is_some_and(|v| v["items"].is_array())),
             Err(ApiError::Status(_) | ApiError::NotReadable) => Ok(false),
@@ -565,77 +616,23 @@ impl Spotify {
     }
 
     /// 專輯裡的曲目。這個端點不帶封面與專輯名，呼叫端用專輯那張補上。
-    pub fn fetch_album_tracks(&mut self, aid: &str) -> Result<Vec<Album>, ApiError> {
-        let mut out = Vec::new();
-        let mut offset = 0usize;
-        loop {
-            let page = self
-                .get(&format!("/albums/{aid}/tracks"), &[("limit", "50".into()), ("offset", offset.to_string())])?
-                .unwrap_or_default();
-            let items = page["items"].as_array().cloned().unwrap_or_default();
-            for (k, t) in items.iter().enumerate() {
-                if t.is_null() {
-                    continue;
-                }
-                out.push(track_of(t, out.len(), offset + k));
-            }
-            offset += items.len();
-            if items.is_empty() || offset as u64 >= page["total"].as_u64().unwrap_or(0) {
-                break;
-            }
-        }
-        Ok(out)
+    pub fn fetch_album_tracks(&self, aid: &str) -> Result<Vec<Album>, ApiError> {
+        all_pages(usize::MAX, |at, n| self.album_tracks(aid, at, n))
     }
 
-    /// 清單裡的曲目。2026-02 起端點改名 `/items`、每筆的曲目鍵 track→item，兩邊都接。
-    pub fn fetch_playlist_tracks(&mut self, pid: &str) -> Result<Vec<Album>, ApiError> {
-        let mut out = Vec::new();
-        let mut offset = 0usize;
-        let mut path = format!("/playlists/{pid}/items");
-        loop {
-            let q = [
-                ("limit", "100".to_string()),
-                ("offset", offset.to_string()),
-                ("additional_types", "track".to_string()),
-            ];
-            let page = match self.get(&path, &q) {
-                // 還沒換到新端點的帳號：退回舊的 /tracks
-                Err(ApiError::Status(404)) if offset == 0 && path.ends_with("/items") => {
-                    path = format!("/playlists/{pid}/tracks");
-                    continue;
-                }
-                other => other?.unwrap_or_default(),
-            };
-            let Some(items) = page["items"].as_array().cloned() else {
-                return Err(ApiError::NotReadable);
-            };
-            for (k, it) in items.iter().enumerate() {
-                let t = if it["item"].is_object() { &it["item"] } else { &it["track"] };
-                // episode 之類的跳過
-                if !t.is_object() || t["type"].as_str().unwrap_or("track") != "track" {
-                    continue;
-                }
-                let mut tr = track_of(t, out.len(), offset + k);
-                let al = &t["album"];
-                let (art, art_sm) = images(&al["images"]);
-                tr.album = str_of(&al["name"]);
-                tr.album_uri = str_of(&al["uri"]);
-                tr.art = art;
-                tr.art_sm = art_sm;
-                tr.is_local = t["is_local"].as_bool().unwrap_or(false);
-                out.push(tr);
-            }
-            offset += items.len();
-            if items.is_empty() || offset as u64 >= page["total"].as_u64().unwrap_or(0) {
-                break;
-            }
-        }
-        Ok(out)
+    /// 清單裡的曲目
+    pub fn fetch_playlist_tracks(&self, pid: &str) -> Result<Vec<Album>, ApiError> {
+        all_pages(usize::MAX, |at, n| self.playlist_tracks(pid, at, n))
+    }
+
+    /// 最近按讚的五百首。封面流展開用，一頁只有五十首，全部拿的話請求太多
+    pub fn fetch_liked_tracks(&self) -> Result<Vec<Album>, ApiError> {
+        all_pages(500, |at, n| self.liked_tracks(at, n))
     }
 
     /// 播專輯或播放清單。給 `track_uri` 就從那首開始，下一首接清單的下一首。
     /// 本機檔案（`spotify:local:`）不能當 offset 的 uri，改用位置。
-    pub fn play_context(&mut self, uri: &str, track_uri: Option<&str>, pos: u32) -> Result<(), ApiError> {
+    pub fn play_context(&self, uri: &str, track_uri: Option<&str>, pos: u32) -> Result<(), ApiError> {
         let offset = match track_uri {
             Some(t) if t.starts_with("spotify:track:") => serde_json::json!({ "uri": t }),
             _ => serde_json::json!({ "position": pos }),
@@ -651,7 +648,7 @@ impl Spotify {
 
     /// Spotify 自己的音量（不是 Windows 的）。SMTC 不提供，只能問 Web API。
     /// 回傳 (音量, 裝置允不允許遠端調)；沒有裝置是 `Ok(None)`。
-    pub fn volume(&mut self) -> Result<Option<(Option<u8>, bool)>, ApiError> {
+    pub fn volume(&self) -> Result<Option<(Option<u8>, bool)>, ApiError> {
         let st = self.get("/me/player", &[])?.unwrap_or_default();
         let dev = &st["device"];
         if !dev.is_object() {
@@ -663,7 +660,7 @@ impl Spotify {
         )))
     }
 
-    pub fn set_volume(&mut self, pct: u8) -> Result<(), ApiError> {
+    pub fn set_volume(&self, pct: u8) -> Result<(), ApiError> {
         self.api(
             reqwest::Method::PUT,
             "/me/player/volume",
@@ -674,23 +671,23 @@ impl Spotify {
     }
 
     /// 收藏／取消收藏一首歌。2026-02 起 `/me/tracks` 那組被拿掉，改走 `/me/library`。
-    pub fn set_liked(&mut self, uri: &str, on: bool) -> Result<(), ApiError> {
+    pub fn set_liked(&self, uri: &str, on: bool) -> Result<(), ApiError> {
         let m = if on { reqwest::Method::PUT } else { reqwest::Method::DELETE };
         self.api(m, "/me/library", &[("uris", uri.to_string())], None).map(|_| ())
     }
 
-    pub fn liked(&mut self, uri: &str) -> Result<bool, ApiError> {
+    pub fn liked(&self, uri: &str) -> Result<bool, ApiError> {
         let v = self.get("/me/library/contains", &[("uris", uri.to_string())])?;
         Ok(v.and_then(|v| v.get(0).and_then(|b| b.as_bool())).unwrap_or(false))
     }
 }
 
-fn str_of(v: &serde_json::Value) -> String {
+pub(crate) fn str_of(v: &serde_json::Value) -> String {
     v.as_str().unwrap_or("").to_string()
 }
 
 /// (大圖, 小圖)。專輯固定是 640/300/64；播放清單可能只有一張，也可能是 null。
-fn images(v: &serde_json::Value) -> (String, String) {
+pub(crate) fn images(v: &serde_json::Value) -> (String, String) {
     let urls: Vec<&str> = v
         .as_array()
         .map(|a| a.iter().filter_map(|i| i["url"].as_str()).collect())
@@ -702,7 +699,7 @@ fn images(v: &serde_json::Value) -> (String, String) {
 
 /// 曲目共同的欄位。`n` 是在輸出清單裡的第幾首（拿來讓 id 唯一），
 /// `pos` 是在原清單裡的位置。
-fn track_of(t: &serde_json::Value, n: usize, pos: usize) -> Album {
+pub(crate) fn track_of(t: &serde_json::Value, n: usize, pos: usize) -> Album {
     let tid = t["id"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
     Album {
         // 同一首可能在清單裡出現兩次，id 加上序號才不會撞
@@ -714,6 +711,7 @@ fn track_of(t: &serde_json::Value, n: usize, pos: usize) -> Album {
             .as_array()
             .map(|v| v.iter().filter_map(|x| x["name"].as_str()).collect::<Vec<_>>().join(", "))
             .unwrap_or_default(),
+        artist_id: str_of(&t["artists"][0]["id"]),
         duration: t["duration_ms"].as_i64().unwrap_or(0),
         pos: Some(pos as u32),
         kind: "track".into(),
@@ -794,5 +792,61 @@ mod tests {
         let al = Album { kind: "album".into(), ..Default::default() };
         let out = serde_json::to_string(&al).unwrap();
         assert!(!out.contains("track_id") && !out.contains("\"pos\"") && !out.contains("own"), "{out}");
+    }
+
+    use crate::fakeapi::{Fake, ok, status, wait};
+
+    fn token(n: &str) -> serde_json::Value {
+        json!({ "access_token": n, "refresh_token": "r1", "expires_in": 3600 })
+    }
+
+    #[test]
+    fn 兩條執行緒同時發現權杖過期_只換一次() {
+        let f = Fake::new(|w, a| match w {
+            "POST /token" => ok(token("new")).after(150),
+            _ if a == "Bearer new" => ok(json!({})),
+            _ => status(401),
+        });
+        // 一輪是時間到了，一輪是時間沒到但伺服器說不行（401）
+        for left in [-10.0, 3600.0] {
+            let sp = f.spotify(left);
+            let before = f.reqs("POST /token").len();
+            std::thread::scope(|s| {
+                let hs: Vec<_> = (0..4).map(|_| { let sp = sp.clone(); s.spawn(move || sp.get("/me", &[]).is_ok()) }).collect();
+                assert!(hs.into_iter().all(|h| h.join().unwrap()));
+            });
+            assert_eq!(f.reqs("POST /token").len() - before, 1, "left={left}");
+        }
+    }
+
+    #[test]
+    fn 換權杖途中登出_新權杖不能存回去() {
+        let f = Fake::new(|_, _| ok(token("new")).after(200));
+        let sp = f.spotify(-10.0);
+        std::thread::scope(|s| {
+            let h = s.spawn(|| sp.get("/me", &[]));
+            wait("換權杖的請求", || !f.reqs("POST /token").is_empty());
+            let t = std::time::Instant::now();
+            sp.logout();
+            assert!(t.elapsed().as_millis() < 100, "登出不該等換權杖");
+            assert!(matches!(h.join().unwrap(), Err(ApiError::NotAuthed)));
+        });
+        assert!(!sp.logged_in() && !f.paths.tokens.exists());
+        assert_eq!(sp.session(), 1);
+    }
+
+    #[test]
+    fn 短暫塞車_播放控制不等_讀資料等完再試() {
+        let n = std::sync::atomic::AtomicU32::new(0);
+        let f = Fake::new(move |_, _| {
+            if n.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(2) { status(429) } else { ok(json!({})) }
+        });
+        let sp = f.spotify(3600.0);
+        assert!(sp.get("/me", &[]).is_ok());
+        assert_eq!(f.reqs("GET /me").len(), 2);
+        let t = std::time::Instant::now();
+        assert!(matches!(sp.impatient().get("/me", &[]), Err(ApiError::RateLimited { .. })));
+        assert!(t.elapsed().as_millis() < 500, "{:?}", t.elapsed());
+        assert!(sp.rate_limited_until() > 0.0, "限流時間要共用");
     }
 }

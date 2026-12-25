@@ -1,4 +1,5 @@
-"""產生 assets/THIRD-PARTY-LICENSES.txt：編進 exe 的每個 crate 的授權全文。
+"""產生 assets/THIRD-PARTY-LICENSES.txt（電腦版）與 THIRD-PARTY-LICENSES-android.txt（手機版）：
+編進程式的每個 crate 的授權全文。兩版的相依不同，內建的東西也不同（手機版有字型、沒有視覺效果），所以各一份。
 
 相依有變（cargo add / cargo update）就重跑：python gen_licenses.py
 只收真的會連結進 exe 的：一般相依，排除 proc-macro 與只在建置時用的套件。
@@ -12,10 +13,8 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.join(ROOT, "assets", "THIRD-PARTY-LICENSES.txt")
-TARGET = "x86_64-pc-windows-msvc"
 
-# 不是 crate、但也編進 exe 的東西
+# 不是 crate、但也編進程式的東西
 EXTRA = [
     ("Butterchurn", "2.6.7", "MIT", "https://github.com/jberg/butterchurn",
      "視覺效果的 preset 引擎移植自 Butterchurn（shader 轉換與 preset 參數語意）。",
@@ -43,7 +42,14 @@ EXTRA = [
      "歌詞自動對齊的人聲分離模型：網路結構移植自 Open-Unmix；權重（vocals-b62c91ce.pth，"
      "https://zenodo.org/records/3370489 ，MIT）不在 exe 內，第一次用時從 Zenodo 下載。",
      "MIT License\n\nCopyright (c) 2019 Inria (Fabian-Robert Stöter, Antoine Liutkus)"),
+    ("whisper.cpp", "b5454", "MIT", "https://github.com/ggml-org/whisper.cpp",
+     "「比對歌詞內容」用的語音辨識。不在 exe 內，打開這個功能時從 GitHub 下載 whisper-cli 與 DLL、"
+     "從 Hugging Face 下載 ggml-small.bin（OpenAI Whisper 權重，MIT）。",
+     "MIT License\n\nCopyright (c) 2023-2026 The ggml authors"),
 ]
+# 只有電腦版有：視覺效果、歌詞自動對齊與比對歌詞內容不編進手機版
+DESKTOP_ONLY = {"Butterchurn", "butterchurn-presets", "Open-Unmix（umxhq）", "whisper.cpp"}
+
 MIT_BODY = """Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights
@@ -65,9 +71,9 @@ SOFTWARE."""
 LICENSE_FILE = re.compile(r"^(LICEN[CS]E|COPYING|COPYRIGHT|NOTICE|UNLICENSE)([-_.].*)?$", re.I)
 
 
-def metadata():
+def metadata(target, manifest):
     out = subprocess.run(
-        ["cargo", "metadata", "--format-version", "1", "--filter-platform", TARGET],
+        ["cargo", "metadata", "--format-version", "1", "--filter-platform", target, "--manifest-path", manifest],
         cwd=ROOT, capture_output=True, check=True).stdout
     return json.loads(out)
 
@@ -121,8 +127,52 @@ def read(path):
     return t.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
 
 
+def font_ofl():
+    """手機版內建的字型。OFL 第 2 條：隨軟體散布要附著作權行與授權全文"""
+    def lic(name):
+        return read(os.path.join(ROOT, "android", "fonts", name))
+    return [
+        ("辰宇落雁體 2.0", "2.100", "OFL-1.1", "https://github.com/Chenyu-otf/chenyuluoyan_thin",
+         "內建字型，原檔未修改。", lic("OFL.txt")),
+        ("霞鶩文楷 TC", "1.530", "OFL-1.1", "https://github.com/lxgw/LxgwWenkaiTC",
+         "內建字型（Regular、Medium），原檔未修改。", lic("OFL-LXGWWenKaiTC.txt")),
+    ]
+
+
+DESKTOP_INTRO = [
+    "VitroDeck.exe 是用 Rust 編譯的單一執行檔，裡面含有下列開源元件。",
+    "以下列出各元件的授權條款，以符合其散布時的姓名標示要求。",
+    "",
+    "VitroDeck 本身的著作權與這些元件無關，各元件的權利屬於其各自的作者。",
+    "有多種授權可選的元件（例如 MIT OR Apache-2.0），本程式選用下文所附的那一種；",
+    "可選 GPL 的元件一律選用其非 GPL 的授權。",
+    "",
+    "圖形驅動、媒體控制等 Windows 系統元件由使用者的作業系統提供，",
+    "未包含在本執行檔內。",
+]
+ANDROID_INTRO = [
+    "VitroDeck 手機版含有下列開源元件與字型。",
+    "以下列出各元件的授權條款，以符合其散布時的姓名標示要求。",
+    "",
+    "VitroDeck 本身的著作權與這些元件無關，各元件的權利屬於其各自的作者。",
+    "有多種授權可選的元件（例如 MIT OR Apache-2.0），本程式選用下文所附的那一種；",
+    "可選 GPL 的元件一律選用其非 GPL 的授權。",
+    "",
+    "圖形驅動、媒體控制等 Android 系統元件由手機提供，未包含在本程式內。",
+]
+
+
 def main():
-    d = metadata()
+    generate("THIRD-PARTY-LICENSES.txt", "x86_64-pc-windows-msvc", "Cargo.toml", DESKTOP_INTRO, EXTRA)
+    if not os.path.isdir(os.path.join(ROOT, "android")):
+        return
+    generate("THIRD-PARTY-LICENSES-android.txt", "aarch64-linux-android", os.path.join("android", "Cargo.toml"),
+             ANDROID_INTRO, font_ofl() + [e for e in EXTRA if e[0] not in DESKTOP_ONLY])
+
+
+def generate(name, target, manifest, intro, extra):
+    dest = os.path.join(ROOT, "assets", name)
+    d = metadata(target, manifest)
     pkgs = linked_packages(d)
     groups = {}     # 授權文字 -> [套件]
     order = []
@@ -148,22 +198,14 @@ def main():
         "VitroDeck —— 第三方軟體授權",
         "=" * 64,
         "",
-        "VitroDeck.exe 是用 Rust 編譯的單一執行檔，裡面含有下列開源元件。",
-        "以下列出各元件的授權條款，以符合其散布時的姓名標示要求。",
+        *intro,
         "",
-        "VitroDeck 本身的著作權與這些元件無關，各元件的權利屬於其各自的作者。",
-        "有多種授權可選的元件（例如 MIT OR Apache-2.0），本程式選用下文所附的那一種；",
-        "可選 GPL 的元件一律選用其非 GPL 的授權。",
-        "",
-        "圖形驅動、媒體控制等 Windows 系統元件由使用者的作業系統提供，",
-        "未包含在本執行檔內。",
-        "",
-        "共 %d 個元件。" % (len(pkgs) + len(EXTRA)),
+        "共 %d 個元件。" % (len(pkgs) + len(extra)),
         "=" * 64,
     ]
-    for name, ver, lic, src, note, head in EXTRA:
+    for name, ver, lic, src, note, head in extra:
         out += ["", "", rule, "%s %s" % (name, ver), "授權：%s" % lic, "來源：%s" % src, note, rule, "",
-                head + "\n\n" + MIT_BODY]
+                head + "\n\n" + MIT_BODY if lic == "MIT" else head]
     for text in order:
         ps = groups[text]
         out += ["", "", rule]
@@ -186,11 +228,11 @@ def main():
     if not apache:
         sys.exit("找不到 Apache-2.0 全文")
     out += ["", "", rule, "Apache License 2.0 全文", rule, "", apache]
-    os.makedirs(os.path.dirname(OUT), exist_ok=True)
-    with open(OUT, "w", encoding="utf-8", newline="\r\n") as f:
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    with open(dest, "w", encoding="utf-8", newline="\r\n") as f:
         f.write("\n".join(out) + "\n")
     print("%d 個 crate，%d 段授權文字，%d 個沒附授權檔 -> %s"
-          % (len(pkgs), len(order), len(missing), OUT))
+          % (len(pkgs), len(order), len(missing), dest))
     for p in missing:
         print("  沒附授權檔：", p["name"], p["version"], p.get("license"))
 

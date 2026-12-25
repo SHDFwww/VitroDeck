@@ -56,6 +56,14 @@ pub fn on() -> bool {
 }
 
 /// 現在的 QPC，100 ns 單位（跟 WASAPI 封包時刻同一個鐘）
+#[cfg(not(windows))]
+pub fn qpc_hns() -> u64 {
+    // Android 沒有 QPC，換成程式啟動以來的單調時鐘（同樣是 100 ns 單位）
+    static T0: OnceLock<std::time::Instant> = OnceLock::new();
+    (T0.get_or_init(std::time::Instant::now).elapsed().as_nanos() / 100) as u64
+}
+
+#[cfg(windows)]
 pub fn qpc_hns() -> u64 {
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
     let (mut c, mut f) = (0i64, 0i64);

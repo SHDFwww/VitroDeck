@@ -344,7 +344,7 @@ pub struct Fetcher {
 impl Fetcher {
     pub fn new(dir: PathBuf) -> Self {
         Self {
-            http: reqwest::blocking::Client::builder()
+            http: crate::config::http()
                 .user_agent(config::user_agent())
                 .timeout(std::time::Duration::from_secs(12))
                 .build()

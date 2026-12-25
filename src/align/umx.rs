@@ -142,7 +142,7 @@ impl Umx {
     fn from_bytes(raw: &[u8]) -> Self {
         let t = |name: &str| -> Vec<f32> {
             let &(_, off, n) = TABLE.iter().find(|e| e.0 == name).expect("表裡沒有這個張量");
-            raw[off..off + n * 4].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+            raw[off..off + n * 4].as_chunks().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
         };
         let bn = |p: &str| fold_bn(&t(&format!("{p}.weight")), &t(&format!("{p}.bias")), &t(&format!("{p}.running_mean")), &t(&format!("{p}.running_var")));
         let cell = |l: usize, rev: bool| {
@@ -192,7 +192,7 @@ impl Umx {
             }
         }
         let mut h1 = matmul_t(&x, &self.fc1, n, 2 * MAX_BIN, H);
-        for row in h1.chunks_exact_mut(H) {
+        for row in h1.as_chunks_mut::<H>().0 {
             for (j, v) in row.iter_mut().enumerate() {
                 *v = (*v * self.bn1.0[j] + self.bn1.1[j]).tanh();
             }
@@ -237,7 +237,7 @@ impl Umx {
             cat[f * 2 * H + H..][..H].copy_from_slice(&cur[f * H..][..H]);
         }
         let mut h2 = matmul_t(&cat, &self.fc2, n, 2 * H, H);
-        for row in h2.chunks_exact_mut(H) {
+        for row in h2.as_chunks_mut::<H>().0 {
             for (j, v) in row.iter_mut().enumerate() {
                 *v = (*v * self.bn2.0[j] + self.bn2.1[j]).max(0.0);
             }

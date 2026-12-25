@@ -3,6 +3,7 @@
 //! 都是疊在已經畫好的畫面上。跟設定面板一樣，每幀重新模糊一次底下的
 //! 東西給玻璃取樣 —— 底下那頁照樣在動。
 
+use crate::i18n::{tr, trf};
 use std::collections::HashMap;
 
 use glyphon::TextBounds;
@@ -133,7 +134,7 @@ pub fn render_search(
     // 篩不到東西：畫在原本專輯名的位置，跟 web 版的 `#meta-title` 同一格
     if no_match {
         let f = ui::flow(fw, fh, cover_scale);
-        let msg = "找不到符合的專輯";
+        let msg = tr("找不到符合的專輯");
         let (mw, _) = text.measure(msg, 30.0, 40.0, None);
         text.push(msg, f.cx - mw * 0.5, f.cy - 20.0, 30.0, 40.0,
                   theme::ink(0.55), 600, None, None);
@@ -173,10 +174,19 @@ pub struct PickerView<'a> {
 #[derive(Default)]
 pub struct FitCache {
     map: HashMap<(String, u16, u32), String>,
+    k: f32,
 }
 
 impl FitCache {
-    fn get(&mut self, text: &mut Text, s: &str, size: f32, lh: f32, w: f32, weight: u16) -> String {
+    /// 換了字級或字型就全部重算
+    pub(crate) fn tidy(&mut self, k: f32) {
+        if self.k != k {
+            self.k = k;
+            self.map.clear();
+        }
+    }
+
+    pub(crate) fn get(&mut self, text: &mut Text, s: &str, size: f32, lh: f32, w: f32, weight: u16) -> String {
         let key = (s.to_string(), weight, w.round() as u32);
         if let Some(v) = self.map.get(&key) {
             return v.clone();
@@ -249,7 +259,7 @@ pub fn render_picker(
         .border(1.0, theme::ink(0.15)));
     text.push("/", s.x + 20.0, s.cy() - 10.5, 16.0, 21.0, theme::ink(0.4), 400, None, None);
     let caret = draw_input(text, quads, v.input, s.x + 38.0, s.cy(), s.w - 58.0, 15.0,
-                           "輸入關鍵字篩選", v.caret_on);
+                           tr("輸入關鍵字篩選"), v.caret_on);
 
     // 分類鈕
     for (i, (r, c)) in l.cats.iter().zip(PICKER_CATS.iter()).enumerate() {
@@ -347,9 +357,9 @@ pub fn render_picker(
     }
 
     let foot = if n == 0 {
-        "沒有符合的 preset".to_string()
+        tr("沒有符合的 preset").to_string()
     } else {
-        format!("{n} 個 · ↑ ↓ 預覽 · Enter 套用 · Esc 取消 · Tab 換分類")
+        trf("{0} 個 · ↑ ↓ 預覽 · Enter 套用 · Esc 取消 · Tab 換分類", &[&n])
     };
     let (fw_, _) = text.measure(&foot, 12.0, 16.0, None);
     text.push(&foot, l.panel.cx() - fw_ * 0.5, l.foot_y, 12.0, 16.0,

@@ -13,6 +13,7 @@
 //! 位置記在 `mini_rect`，存的是**卡片本體**的螢幕矩形（實體像素），不含 Win10 那條
 //! 為了畫陰影四周多留的空白 —— 換條路走的時候位置才不會偏。
 
+use crate::i18n::tr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -143,7 +144,8 @@ fn dominant(px: &[u8]) -> Option<(f32, f32)> {
     Some((hue, best.s / best.w))
 }
 
-fn small_pixels(bytes: &[u8]) -> Option<Vec<u8>> {
+/// 24×24 的 RGBA8，取色用。解不開就 `None`
+pub fn small_pixels(bytes: &[u8]) -> Option<Vec<u8>> {
     let img = image::load_from_memory(bytes).ok()?;
     Some(img.resize_exact(24, 24, image::imageops::FilterType::Triangle).to_rgba8().into_raw())
 }
@@ -440,6 +442,10 @@ impl Mini {
         locked: bool,
         lyrics: bool,
     ) -> anyhow::Result<Self> {
+        // Android 只有一個全螢幕畫面，沒有浮動小視窗
+        #[cfg(not(windows))]
+        anyhow::bail!("這個平台沒有迷你視窗");
+        #[cfg(windows)]
         use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
         let backend = crate::layered::pick_backend();
         let scale = el.primary_monitor().map_or(1.0, |m| m.scale_factor()) as f32;
@@ -457,14 +463,17 @@ impl Mini {
             }
         };
         let pad = if backend == Backend::Layered { (PAD * scale).round() as i32 } else { 0 };
-        let mut attrs = Window::default_attributes()
+        let attrs = Window::default_attributes()
             .with_title("VitroDeck Mini")
             .with_decorations(false)
             .with_resizable(false)
-            .with_visible(false)
-            .with_skip_taskbar(true)
+            .with_visible(false);
+        #[cfg(windows)]
+        let attrs = attrs.with_skip_taskbar(true);
+        let mut attrs = attrs
             .with_position(PhysicalPosition::new(card.0 - pad, card.1 - pad))
             .with_inner_size(PhysicalSize::new(card.2 + 2 * pad as u32, card.3 + 2 * pad as u32));
+        #[cfg(windows)]
         if backend == Backend::Dwm {
             // 沒有標題列的視窗，DWM 預設不給陰影也不給圓角，兩個都要明講
             attrs = attrs.with_undecorated_shadow(true).with_corner_preference(CornerPreference::Round);
@@ -1015,7 +1024,7 @@ pub fn paint(
         }
     };
     let title_max = l.meta_w - if show_tools { 48.0 } else { 0.0 };
-    let title = if c.has { c.title } else { "沒有在播放" };
+    let title = if c.has { c.title } else { tr("沒有在播放") };
     let (ts, tlh) = (l.title_size * s, l.title_size * 1.3 * s);
     let (az, alh) = (l.artist_size * s, l.artist_size * 1.3 * s);
     if l.lyric.is_some() && c.has && !c.artist.is_empty() {
@@ -1151,12 +1160,18 @@ impl Drop for Mini {
     }
 }
 
+#[cfg(windows)]
 fn cursor_screen() -> (i32, i32) {
     let mut p = windows::Win32::Foundation::POINT::default();
     unsafe {
         let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p);
     }
     (p.x, p.y)
+}
+
+#[cfg(not(windows))]
+fn cursor_screen() -> (i32, i32) {
+    (0, 0)
 }
 
 #[cfg(test)]

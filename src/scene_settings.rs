@@ -3,6 +3,7 @@
 //! 背景先模糊一次當毛玻璃的取樣來源，再把面板與每一列畫上去。
 //! 這條路徑跟控制列一樣，只是面板大得多。
 
+use crate::i18n::tr;
 use crate::config::Config;
 use crate::gfx::{self, Gpu, Offscreen};
 use crate::glass::{Glass, Panel};
@@ -53,7 +54,7 @@ pub fn render(
     );
 
     text.begin();
-    text.push("設定", l.panel.x + theme::space::PANEL_X, l.panel.y + theme::space::PANEL_TITLE_Y, theme::ty::TITLE.size, theme::ty::TITLE.line,
+    text.push(tr("設定"), l.panel.x + theme::space::PANEL_X, l.panel.y + theme::space::PANEL_TITLE_Y, theme::ty::TITLE.size, theme::ty::TITLE.line,
               theme::ink(0.95), 600, None, None);
     ui::button(text, &l.close, "✕", 16.0, 1.0, hover == Some(Hit::CloseSettings));
 
@@ -87,7 +88,7 @@ pub fn render(
         text.push(&v, val_x - vw, r.cy() - 10.0, theme::ty::BODY.size, theme::ty::BODY.line,
                   theme::ink(if item.read_only() { 0.5 } else { 0.85 }), 400, None, None);
     }
-    text.push("↑↓ 選　←→／Enter 改　Esc 關", l.panel.x + 22.0,
+    text.push(tr("↑↓ 選　←→／Enter 改　Esc 關"), l.panel.x + 22.0,
               l.panel.y + l.panel.h - 26.0, theme::ty::HINT.size, theme::ty::HINT.line,
               theme::ink(0.32), 400, None, None);
     text.prepare(gpu, w, h)?;

@@ -46,8 +46,8 @@ pub struct Track<'a> {
     pub playing: bool,
     pub pos_ms: i64,
     pub len_ms: i64,
-    /// 跟畫面一樣轉繁體（`lyrics_traditional`）。真的要送時才轉，不是每幀
-    pub zh: bool,
+    /// 跟畫面一樣的簡繁轉換。真的要送時才轉，不是每幀
+    pub zh: crate::zh::Mode,
 }
 
 /// 送到 Discord 的那一筆
@@ -67,7 +67,7 @@ struct Sent {
     playing: bool,
     art: Option<String>,
     start: i64,
-    zh: bool,
+    zh: crate::zh::Mode,
 }
 
 pub struct Presence {
@@ -126,7 +126,7 @@ impl Presence {
         self.sent = Some(Sent { id: t.id.to_string(), playing: t.playing, art: t.art.map(str::to_string), start, zh: t.zh });
         self.cleared = false;
         let span = (t.playing && t.len_ms > 0).then_some((start, start + t.len_ms));
-        let show = |s: &str| t.zh.then(|| crate::zh::to_trad(s)).flatten().unwrap_or_else(|| s.to_string());
+        let show = |s: &str| crate::zh::convert(t.zh, s).unwrap_or_else(|| s.to_string());
         let _ = self.tx.send(Some(Activity {
             title: show(t.title),
             artist: show(t.artist),
@@ -461,7 +461,7 @@ mod tests {
     }
 
     fn track<'a>(id: &'a str, playing: bool, pos: i64, art: Option<&'a str>, pending: bool) -> Track<'a> {
-        Track { id, title: "歌", artist: "人", album: "專輯", art, art_pending: pending, playing, pos_ms: pos, len_ms: 200_000, zh: false }
+        Track { id, title: "歌", artist: "人", album: "專輯", art, art_pending: pending, playing, pos_ms: pos, len_ms: 200_000, zh: crate::zh::Mode::Keep }
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! 合成一律在 sRGB 數值空間做（`gfx.rs`），目的是對齊網頁版 CSS 的混色。
 //! 這裡的 alpha 也都是在那個空間調出來的，不要轉線性。
 
+use crate::i18n::tr;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 // ------------------------------------------------------------------ 模式
@@ -44,9 +45,9 @@ impl Appearance {
     }
     pub fn label(self) -> &'static str {
         match self {
-            Appearance::Auto => "跟隨系統",
-            Appearance::Dark => "深色",
-            Appearance::Light => "淺色",
+            Appearance::Auto => tr("跟隨系統"),
+            Appearance::Dark => tr("深色"),
+            Appearance::Light => tr("淺色"),
         }
     }
     pub fn next(self, d: i32) -> Self {
@@ -871,6 +872,8 @@ pub mod dur {
     pub const SHOW: f32 = 1.05;
     /// 歌詞頁控制列往下收（CSS `--view-anim`）
     pub const BAR_SLIDE: f32 = 0.34;
+    /// 一般歌詞頁的左欄自動收起／放出來：左欄先淡、歌詞再滑過去，兩段都要看得清楚
+    pub const LEFT_FOLD: f32 = 0.6;
     /// 歌詞頁進出場（CSS `--view-anim`）
     pub const VIEW: f32 = 0.34;
     /// 通知列淡入淡出與停留
@@ -892,6 +895,9 @@ pub mod dur {
     pub const MORPH: f32 = 1.1;
     /// 選單縮回按鈕裡
     pub const MORPH_BACK: f32 = 0.46;
+    /// 搜尋與待播滑進來、退出去
+    pub const PANEL_IN: f32 = 0.42;
+    pub const PANEL_OUT: f32 = 0.32;
     /// 開關、滑桿的旋鈕按住時變成玻璃
     pub const LENS: f32 = 0.18;
     /// 大面板蓋到控制列時，控制列的玻璃消散（玻璃不疊玻璃）
@@ -1001,6 +1007,8 @@ pub mod win {
     /// 側欄裡的項目離側欄邊多遠、第一項離頂多遠
     pub const SIDE_PAD: f32 = 10.0;
     pub const SIDE_TOP: f32 = 14.0;
+    /// Android 側欄左下角關閉鈕的邊長（手指點得到）
+    pub const CLOSE: f32 = 40.0;
     /// 右邊內容：上下左右留白、內容最寬多少（再寬就置中）、頁首（大方塊＋頁名）佔的高
     pub const PAD: f32 = 28.0;
     pub const MAX_W: f32 = 640.0;

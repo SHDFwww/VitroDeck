@@ -6,6 +6,7 @@
 //! 每一列都是「標籤 ＋ 目前的值」，點一下換下一個值，存檔立刻落地。
 //! 順序照 Python 版 `settings.js` 的分組：播放、顯示、歌詞、視覺效果、Spotify、其他。
 
+use crate::i18n::{tk, tr, trf};
 use crate::config::Config;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -96,6 +97,12 @@ pub enum Item {
     LyricsVerify,
     /// 只有逐句的歌詞，聽寫歌聲補出逐字時間（`align/fill.rs`）。只在設定視窗，而且自動對齊開著才出現
     LyricsWordFill,
+    /// 一般歌詞頁也自動收起左側面板。只在設定視窗
+    LyricsFold,
+    /// 收起來之後唱片放大擺在右邊。只在設定視窗，而且上面那個開著才出現
+    LyricsDisc,
+    /// 一般歌詞頁的流動背景。只在設定視窗
+    LyricsFlow,
     /// 主視窗的畫面更新率上限。只在設定視窗
     FpsLimit,
     /// 工作列按鈕上的播放進度。只在設定視窗
@@ -104,6 +111,12 @@ pub enum Item {
     TaskbarTitle,
     /// Discord 個人狀態顯示正在聽。只在設定視窗
     DiscordPresence,
+    /// 內建播放（`soloist.rs`）。只在設定視窗
+    BuiltinPlayer,
+    /// 線上瀏覽（`hub.rs`）。只在設定視窗
+    Browse,
+    /// 介面語言。只在設定視窗
+    Language,
 }
 
 /// 字型大小與介面大小的滑桿：一格 5%，80%～150%
@@ -151,7 +164,7 @@ pub const ITEMS: &[Item] = &[
 const RPM_STEPS: [f64; 8] = [1.0, 2.0, 3.0, 5.0, 10.0, 20.0, 100.0 / 3.0, 45.0];
 
 fn on_off(v: bool) -> String {
-    if v { "開".into() } else { "關".into() }
+    if v { tr("開").into() } else { tr("關").into() }
 }
 
 /// 33⅓ 照唱盤的寫法，其他四捨五入
@@ -172,75 +185,81 @@ fn toggle_mode(modes: &mut Vec<String>, key: &str) {
 impl Item {
     pub fn label(self) -> &'static str {
         match self {
-            Item::Device => "播放裝置",
-            Item::Sort => "專輯排序",
-            Item::CoverScale => "封面大小",
-            Item::StartFullscreen => "開啟時全螢幕",
-            Item::Screen => "開在哪個螢幕",
-            Item::F11One => "F11 包含全螢幕",
-            Item::F11Span => "F11 包含跨所有螢幕",
-            Item::LyricsOffset => "歌詞時間偏移",
-            Item::LyricsTraditional => "簡體轉繁體",
-            Item::Ktv => "KTV 提詞",
-            Item::Vinyl => "唱片模式",
-            Item::VinylRpm => "唱片轉速",
-            Item::MiniEnabled => "迷你視窗",
-            Item::MiniLocked => "鎖定迷你視窗",
-            Item::MiniLyrics => "迷你視窗歌詞",
-            Item::MiniRecall => "找不到迷你視窗",
-            Item::CloseToTray => "關閉時縮到系統列",
-            Item::VizEnabled => "視覺效果視圖",
-            Item::VizFps => "視覺效果影格上限",
-            Item::VizCategory => "視覺效果分類",
-            Item::VizShaders => "preset 自帶著色器",
-            Item::Refresh => "收藏",
+            Item::Device => tr("播放裝置"),
+            Item::Sort => tr("專輯排序"),
+            Item::CoverScale => tr("封面大小"),
+            Item::StartFullscreen => tr("開啟時全螢幕"),
+            Item::Screen => tr("開在哪個螢幕"),
+            Item::F11One => tr("F11 包含全螢幕"),
+            Item::F11Span => tr("F11 包含跨所有螢幕"),
+            Item::LyricsOffset => tr("歌詞時間偏移"),
+            Item::LyricsTraditional => tr("簡體轉繁體"),
+            Item::Ktv => tr("KTV 提詞"),
+            Item::Vinyl => tr("唱片模式"),
+            Item::VinylRpm => tr("唱片轉速"),
+            Item::MiniEnabled => tr("迷你視窗"),
+            Item::MiniLocked => tr("鎖定迷你視窗"),
+            Item::MiniLyrics => tr("迷你視窗歌詞"),
+            Item::MiniRecall => tr("找不到迷你視窗"),
+            Item::CloseToTray => tr("關閉時縮到系統列"),
+            Item::VizEnabled => tr("視覺效果視圖"),
+            Item::VizFps => tr("視覺效果影格上限"),
+            Item::VizCategory => tr("視覺效果分類"),
+            Item::VizShaders => tr("preset 自帶著色器"),
+            Item::Refresh => tr("收藏"),
             Item::SpotifyStatus => "Spotify",
-            Item::Version => "版本",
-            Item::UpdateCheck => "啟動時檢查更新",
-            Item::DataDir => "設定檔",
-            Item::About => "關於",
-            Item::Appearance => "外觀",
-            Item::AccentFollow => "強調色隨封面",
-            Item::FontCjk => "中文字型",
-            Item::FontLatin => "英文字型",
-            Item::FontScale => "字型大小",
-            Item::UiScale => "介面大小",
-            Item::LyricsPv => "文字 PV",
-            Item::LyricsPvV2 => "版本",
-            Item::LyricsPvGeo => "背景幾何圖形",
-            Item::LyricsPvWord => "唱到才出現的字",
-            Item::LyricsPvLook => "風格",
-            Item::LyricsPvMotion => "動態強度",
-            Item::LyricsPvBeat => "聽節拍",
-            Item::LyricsPvIdle => "前奏間奏光效",
-            Item::LyricsPvDim => "背景壓暗",
-            Item::LyricsPvGrain => "底片顆粒",
-            Item::LyricsPvVignette => "暗角",
-            Item::LyricsPvFx => "光粒、光澤、散景",
-            Item::LyricsPvCards => "片頭片尾曲名卡",
-            Item::LyricsPvCaption => "翻譯字幕",
-            Item::LyricsAutoalign => "自動對齊歌詞",
-            Item::LyricsVerify => "比對歌詞內容",
-            Item::LyricsWordFill => "逐句歌詞補成逐字",
-            Item::FpsLimit => "畫面更新率上限",
-            Item::TaskbarProgress => "工作列顯示播放進度",
-            Item::TaskbarTitle => "工作列顯示歌手與歌名",
-            Item::DiscordPresence => "Discord 顯示正在聽",
+            Item::Version => tr("版本"),
+            Item::UpdateCheck => tr("啟動時檢查更新"),
+            Item::DataDir => tr("設定檔"),
+            Item::About => tr("關於"),
+            Item::Appearance => tr("外觀"),
+            Item::AccentFollow => tr("強調色隨封面"),
+            Item::FontCjk => tr("中文字型"),
+            Item::FontLatin => tr("英文字型"),
+            Item::FontScale => tr("字型大小"),
+            Item::UiScale => tr("介面大小"),
+            Item::LyricsPv => tr("文字 PV"),
+            Item::LyricsPvV2 => tr("版本"),
+            Item::LyricsPvGeo => tr("背景幾何圖形"),
+            Item::LyricsPvWord => tr("唱到才出現的字"),
+            Item::LyricsPvLook => tr("風格"),
+            Item::LyricsPvMotion => tr("動態強度"),
+            Item::LyricsPvBeat => tr("聽節拍"),
+            Item::LyricsPvIdle => tr("前奏間奏光效"),
+            Item::LyricsPvDim => tr("背景壓暗"),
+            Item::LyricsPvGrain => tr("底片顆粒"),
+            Item::LyricsPvVignette => tr("暗角"),
+            Item::LyricsPvFx => tr("光粒、光澤、散景"),
+            Item::LyricsPvCards => tr("片頭片尾曲名卡"),
+            Item::LyricsPvCaption => tr("翻譯字幕"),
+            Item::LyricsAutoalign => tr("自動對齊歌詞"),
+            Item::LyricsVerify => tr("比對歌詞內容"),
+            Item::LyricsWordFill => tr("逐句歌詞補成逐字"),
+            Item::LyricsFold => tr("自動收起左側面板"),
+            Item::LyricsDisc => tr("收起時放大唱片"),
+            Item::LyricsFlow => tr("流動背景"),
+            Item::FpsLimit => tr("畫面更新率上限"),
+            Item::TaskbarProgress => tr("工作列顯示播放進度"),
+            Item::TaskbarTitle => tr("工作列顯示歌手與歌名"),
+            Item::DiscordPresence => tr("Discord 顯示正在聽"),
+            Item::BuiltinPlayer => tr("內建播放"),
+            Item::Browse => tr("線上瀏覽"),
+            Item::Language => tr("語言"),
         }
     }
 
     /// 這一列的說明。只有值看不出在做什麼的才寫。
     pub fn hint(self) -> &'static str {
         match self {
-            Item::VinylRpm => "預設 3 rpm",
-            Item::VizEnabled => "關掉時 Tab 只在封面流與歌詞之間切換",
-            Item::VizShaders => "關掉只剩網格變形，幾乎整片灰",
-            Item::VizFps => "MilkDrop 是按幀推進的，不限的話在高刷新率螢幕上會快好幾倍",
-            Item::UpdateCheck => "只問 GitHub 有沒有新版，不會自己裝",
-            Item::SpotifyStatus => "還沒有 client_id 的話，按一下開設定精靈",
-            Item::LyricsAutoalign => "首次使用需下載約 36MB 模型",
-            Item::LyricsVerify => "首次使用需下載約 500MB 模型",
-            Item::LyricsWordFill => "第一次播完後在背景算，下次播才有逐字；模型與比對歌詞內容共用",
+            Item::VinylRpm => tr("預設 3 rpm"),
+            Item::VizEnabled => tr("關掉時 Tab 只在封面流與歌詞之間切換"),
+            Item::VizShaders => tr("關掉只剩網格變形，幾乎整片灰"),
+            Item::VizFps => tr("MilkDrop 是按幀推進的，不限的話在高刷新率螢幕上會快好幾倍"),
+            Item::UpdateCheck => tr("只問 GitHub 有沒有新版，不會自己裝"),
+            Item::SpotifyStatus => tr("還沒有 client_id 的話，按一下開設定精靈"),
+            Item::LyricsAutoalign => tr("首次使用需下載約 36MB 模型"),
+            Item::LyricsVerify => tr("首次使用需下載約 500MB 模型"),
+            Item::LyricsWordFill => tr("第一次播完後在背景算，下次播才有逐字；模型與比對歌詞內容共用"),
             _ => "",
         }
     }
@@ -248,7 +267,7 @@ impl Item {
     /// 標籤右邊的小徽章。只有還在試的功能才有
     pub fn badge(self) -> &'static str {
         match self {
-            Item::LyricsPv | Item::LyricsPvV2 | Item::LyricsPvGeo | Item::LyricsPvWord | Item::LyricsVerify | Item::LyricsWordFill => "實驗中",
+            Item::LyricsPv | Item::LyricsPvV2 | Item::LyricsPvGeo | Item::LyricsPvWord | Item::LyricsVerify | Item::LyricsWordFill | Item::BuiltinPlayer | Item::Browse => tr("實驗中"),
             _ => "",
         }
     }
@@ -258,18 +277,18 @@ impl Item {
     pub fn value(self, cfg: &Config, logged_in: bool, data_dir: &str, login_msg: &str, update: &str) -> String {
         let has = |k: &str| cfg.f11_modes.iter().any(|m| m == k);
         match self {
-            Item::Device => "選擇…（D）".into(),
+            Item::Device => tr("選擇…（D）").into(),
             Item::Sort => match cfg.sort.as_str() {
-                "name" => "專輯名".into(),
-                "artist" => "演出者".into(),
-                "year" => "年份".into(),
-                _ => "加入時間".into(),
+                "name" => tr("專輯名").into(),
+                "artist" => tr("演出者").into(),
+                "year" => tr("年份").into(),
+                _ => tr("加入時間").into(),
             },
             Item::CoverScale => format!("{:.0}%", cfg.cover_scale * 100.0),
             Item::StartFullscreen => on_off(cfg.start_fullscreen),
             Item::Screen => match cfg.screen {
-                Some(i) => format!("第 {i} 個"),
-                None => "自動".into(),
+                Some(i) => trf("第 {0} 個", &[&i]),
+                None => tr("自動").into(),
             },
             Item::F11One => on_off(has("one")),
             Item::F11Span => on_off(has("span")),
@@ -282,7 +301,7 @@ impl Item {
             Item::LyricsPvWord => on_off(cfg.lyrics_pv_word),
             Item::LyricsPvLook => match crate::pv::style::Look::parse(&cfg.lyrics_pv_look) {
                 Some(l) => l.name().into(),
-                None => "自動".into(),
+                None => tr("自動").into(),
             },
             Item::LyricsPvMotion => format!("{:.0}%", cfg.lyrics_pv_motion * 100.0),
             Item::LyricsPvBeat => on_off(cfg.lyrics_pv_beat),
@@ -293,6 +312,9 @@ impl Item {
             Item::LyricsPvFx => on_off(cfg.lyrics_pv_fx),
             Item::LyricsPvCaption => on_off(cfg.lyrics_pv_caption),
             Item::LyricsPvCards => on_off(cfg.lyrics_pv_cards),
+            Item::LyricsFold => on_off(cfg.lyrics_fold),
+            Item::LyricsDisc => on_off(cfg.lyrics_disc),
+            Item::LyricsFlow => on_off(cfg.lyrics_flow),
             Item::LyricsAutoalign => on_off(cfg.lyrics_autoalign),
             Item::LyricsVerify => on_off(cfg.lyrics_verify),
             Item::LyricsWordFill => on_off(cfg.lyrics_wordfill),
@@ -301,48 +323,51 @@ impl Item {
             Item::MiniEnabled => on_off(cfg.mini_enabled),
             Item::MiniLocked => on_off(cfg.mini_locked),
             Item::MiniLyrics => on_off(cfg.mini_lyrics),
-            Item::MiniRecall => "叫回來".into(),
+            Item::MiniRecall => tr("叫回來").into(),
             Item::CloseToTray => on_off(cfg.close_to_tray),
             Item::VizEnabled => on_off(cfg.viz_enabled),
             Item::VizFps => {
                 if cfg.viz_fps == 0 {
-                    "不限".into()
+                    tr("不限").into()
                 } else {
                     format!("{} fps", cfg.viz_fps)
                 }
             }
             Item::VizCategory => crate::viz::Category::parse_pub(&cfg.viz_category).label().into(),
             Item::VizShaders => on_off(cfg.viz_preset_shaders),
-            Item::Refresh => "重新整理（R）".into(),
+            Item::Refresh => tr("重新整理（R）").into(),
             Item::SpotifyStatus => {
                 if !login_msg.is_empty() {
                     login_msg.to_string()
                 } else if !cfg.client_id_looks_valid() {
-                    "沒設定 client_id".into()
+                    tr("沒設定 client_id").into()
                 } else if logged_in {
-                    "已登入（按一下登出）".into()
+                    tr("已登入（按一下登出）").into()
                 } else {
-                    "按一下登入".into()
+                    tr("按一下登入").into()
                 }
             }
             Item::Version if update.is_empty() => format!("VitroDeck {}", crate::config::VERSION),
             Item::Version => update.to_string(),
             Item::UpdateCheck => on_off(cfg.update_check),
             Item::DataDir => data_dir.to_string(),
-            Item::About => "關於 / 中斷連結…（I）".into(),
+            Item::About => tr("關於 / 中斷連結…（I）").into(),
             Item::Appearance => crate::theme::Appearance::parse(&cfg.appearance).label().into(),
             Item::AccentFollow => on_off(cfg.accent_follow),
-            Item::FontCjk if cfg.font_cjk.is_empty() => "預設".into(),
+            Item::FontCjk if cfg.font_cjk.is_empty() => tr("預設").into(),
             Item::FontCjk => cfg.font_cjk.clone(),
-            Item::FontLatin if cfg.font_latin.is_empty() => "跟中文字型一樣".into(),
+            Item::FontLatin if cfg.font_latin.is_empty() => tr("跟中文字型一樣").into(),
             Item::FontLatin => cfg.font_latin.clone(),
             Item::FontScale => format!("{:.0}%", cfg.font_scale * 100.0),
             Item::UiScale => format!("{:.0}%", cfg.ui_scale * 100.0),
-            Item::FpsLimit if cfg.fps_limit == 0 => "跟隨螢幕".into(),
+            Item::FpsLimit if cfg.fps_limit == 0 => tr("跟隨螢幕").into(),
             Item::FpsLimit => format!("{} fps", cfg.fps_limit),
             Item::TaskbarProgress => on_off(cfg.taskbar_progress),
             Item::TaskbarTitle => on_off(cfg.taskbar_title),
             Item::DiscordPresence => on_off(cfg.discord_presence),
+            Item::BuiltinPlayer => on_off(cfg.builtin_player),
+            Item::Browse => on_off(cfg.browse),
+            Item::Language => self.choices(0).swap_remove(self.choice(cfg, 0)),
         }
     }
 
@@ -403,6 +428,9 @@ impl Item {
             Item::LyricsPvFx => cfg.lyrics_pv_fx = !cfg.lyrics_pv_fx,
             Item::LyricsPvCaption => cfg.lyrics_pv_caption = !cfg.lyrics_pv_caption,
             Item::LyricsPvCards => cfg.lyrics_pv_cards = !cfg.lyrics_pv_cards,
+            Item::LyricsFold => cfg.lyrics_fold = !cfg.lyrics_fold,
+            Item::LyricsDisc => cfg.lyrics_disc = !cfg.lyrics_disc,
+            Item::LyricsFlow => cfg.lyrics_flow = !cfg.lyrics_flow,
             Item::LyricsAutoalign => cfg.lyrics_autoalign = !cfg.lyrics_autoalign,
             Item::LyricsVerify => cfg.lyrics_verify = !cfg.lyrics_verify,
             Item::LyricsWordFill => cfg.lyrics_wordfill = !cfg.lyrics_wordfill,
@@ -424,6 +452,12 @@ impl Item {
             Item::TaskbarProgress => cfg.taskbar_progress = !cfg.taskbar_progress,
             Item::TaskbarTitle => cfg.taskbar_title = !cfg.taskbar_title,
             Item::DiscordPresence => cfg.discord_presence = !cfg.discord_presence,
+            Item::BuiltinPlayer => cfg.builtin_player = !cfg.builtin_player,
+            Item::Browse => cfg.browse = !cfg.browse,
+            Item::Language => {
+                let n = (self.choice(cfg, 0) as i32 + d).rem_euclid(LANGS.len() as i32) as usize;
+                self.set_choice(cfg, n);
+            }
             Item::VizEnabled => cfg.viz_enabled = !cfg.viz_enabled,
             Item::VizFps => {
                 const STEPS: [u32; 4] = [30, 60, 120, 0];
@@ -470,7 +504,8 @@ impl Item {
             | Item::VizCategory
             | Item::Appearance
             | Item::FpsLimit
-            | Item::LyricsPvV2 => Control::Choice,
+            | Item::LyricsPvV2
+            | Item::Language => Control::Choice,
             // 自動加十種風格，十一格；值寫風格名
             Item::LyricsPvLook => Control::Slider { steps: PV_LOOKS.len() + 1, ticks: true },
             // 一格 25%，0%～150%
@@ -515,6 +550,9 @@ impl Item {
             Item::LyricsPvFx => cfg.lyrics_pv_fx,
             Item::LyricsPvCaption => cfg.lyrics_pv_caption,
             Item::LyricsPvCards => cfg.lyrics_pv_cards,
+            Item::LyricsFold => cfg.lyrics_fold,
+            Item::LyricsDisc => cfg.lyrics_disc,
+            Item::LyricsFlow => cfg.lyrics_flow,
             Item::LyricsAutoalign => cfg.lyrics_autoalign,
             Item::LyricsVerify => cfg.lyrics_verify,
             Item::LyricsWordFill => cfg.lyrics_wordfill,
@@ -526,6 +564,8 @@ impl Item {
             Item::TaskbarProgress => cfg.taskbar_progress,
             Item::TaskbarTitle => cfg.taskbar_title,
             Item::DiscordPresence => cfg.discord_presence,
+            Item::BuiltinPlayer => cfg.builtin_player,
+            Item::Browse => cfg.browse,
             Item::VizEnabled => cfg.viz_enabled,
             Item::VizShaders => cfg.viz_preset_shaders,
             Item::UpdateCheck => cfg.update_check,
@@ -538,13 +578,14 @@ impl Item {
     pub fn choices(self, screens: usize) -> Vec<String> {
         let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect();
         match self {
-            Item::Sort => v(&["加入時間", "專輯名", "演出者", "年份"]),
-            Item::Screen => std::iter::once("自動".to_string()).chain((1..=screens.max(1)).map(|i| i.to_string())).collect(),
-            Item::VizFps => v(&["30", "60", "120", "不限"]),
+            Item::Sort => v(&[tr("加入時間"), tr("專輯名"), tr("演出者"), tr("年份")]),
+            Item::Screen => std::iter::once(tr("自動").to_string()).chain((1..=screens.max(1)).map(|i| i.to_string())).collect(),
+            Item::VizFps => v(&["30", "60", "120", tr("不限")]),
             Item::VizCategory => VIZ_CATS.iter().map(|c| c.label().to_string()).collect(),
             Item::Appearance => APPEARANCES.iter().map(|a| a.label().to_string()).collect(),
-            Item::FpsLimit => v(&["跟隨螢幕", "120", "60", "30"]),
+            Item::FpsLimit => v(&[tr("跟隨螢幕"), "120", "60", "30"]),
             Item::LyricsPvV2 => v(&["PV1", "PV2"]),
+            Item::Language => std::iter::once(tr("自動")).chain(crate::i18n::NAMES).map(str::to_string).collect(),
             _ => Vec::new(),
         }
     }
@@ -565,6 +606,7 @@ impl Item {
             }
             Item::FpsLimit => LIMITS.iter().position(|v| *v == cfg.fps_limit),
             Item::LyricsPvV2 => Some(cfg.lyrics_pv_v2 as usize),
+            Item::Language => LANGS.iter().position(|v| *v == cfg.language),
             _ => None,
         };
         i.filter(|i| *i < self.choices(screens).len()).unwrap_or(0)
@@ -579,6 +621,7 @@ impl Item {
             Item::Appearance => cfg.appearance = APPEARANCES.get(i).copied().unwrap_or_default().key().to_string(),
             Item::FpsLimit => cfg.fps_limit = *LIMITS.get(i).unwrap_or(&LIMITS[0]),
             Item::LyricsPvV2 => cfg.lyrics_pv_v2 = i >= 1,
+            Item::Language => cfg.language = LANGS.get(i).unwrap_or(&LANGS[0]).to_string(),
             _ => {}
         }
     }
@@ -623,11 +666,11 @@ impl Item {
     /// 設定視窗裡按鈕上寫的字
     pub fn button_label(self) -> &'static str {
         match self {
-            Item::Device => "選擇…",
-            Item::Refresh => "重新整理",
-            Item::DataDir => "打開資料夾",
-            Item::About => "打開…",
-            Item::MiniRecall => "叫回來",
+            Item::Device => tr("選擇…"),
+            Item::Refresh => tr("重新整理"),
+            Item::DataDir => tr("打開資料夾"),
+            Item::About => tr("打開…"),
+            Item::MiniRecall => tr("叫回來"),
             _ => "",
         }
     }
@@ -659,10 +702,36 @@ impl Item {
 
     /// 現在不顯示的列（不是停用：整列不畫、鍵盤也走不到）。只跟著別的開關才有意義的選項
     pub fn hidden(self, cfg: &Config) -> bool {
+        // 手機上沒有的東西：視窗、螢幕、工作列、Discord、自動對齊（要 whisper 與錄音）、
+        // 開資料夾、換 exe 的更新
+        #[cfg(target_os = "android")]
+        if matches!(
+            self,
+            Item::DiscordPresence
+                | Item::BuiltinPlayer
+                | Item::Browse
+                | Item::StartFullscreen
+                | Item::Screen
+                | Item::F11One
+                | Item::F11Span
+                | Item::CloseToTray
+                | Item::TaskbarProgress
+                | Item::TaskbarTitle
+                | Item::LyricsAutoalign
+                | Item::LyricsVerify
+                | Item::LyricsWordFill
+                | Item::DataDir
+                | Item::UpdateCheck
+        ) {
+            return true;
+        }
         match self {
+            // 簡中介面不做簡轉繁（見 `apply_language`），開關沒有對象
+            Item::LyricsTraditional => crate::i18n::get() == crate::i18n::Lang::ZhCn,
             // PV2 才有的
             Item::LyricsPvGeo | Item::LyricsPvWord | Item::LyricsPvCaption | Item::LyricsPvCards => !cfg.lyrics_pv_v2,
             Item::LyricsVerify | Item::LyricsWordFill => !cfg.lyrics_autoalign,
+            Item::LyricsDisc => !cfg.lyrics_fold,
             _ => false,
         }
     }
@@ -707,6 +776,7 @@ pub enum Edit {
 }
 
 const PV_LOOKS: [crate::pv::style::Look; 10] = crate::pv::style::LOOKS;
+const LANGS: [&str; 4] = crate::i18n::KEYS;
 const PV_MOTION_STEPS: usize = 7;
 const PV_DIM_STEPS: usize = 17;
 const SORTS: [&str; 4] = ["added", "name", "artist", "year"];
@@ -736,19 +806,23 @@ pub enum Page {
     About,
 }
 
+#[cfg(not(target_os = "android"))]
 pub const PAGES: [Page; 8] = [Page::Account, Page::Display, Page::Lyrics, Page::Pv, Page::Vinyl, Page::Mini, Page::Viz, Page::About];
+/// 手機沒有迷你視窗與 MilkDrop
+#[cfg(target_os = "android")]
+pub const PAGES: [Page; 6] = [Page::Account, Page::Display, Page::Lyrics, Page::Pv, Page::Vinyl, Page::About];
 
 impl Page {
     pub fn label(self) -> &'static str {
         match self {
-            Page::Account => "帳號與播放",
-            Page::Display => "顯示",
-            Page::Lyrics => "歌詞",
+            Page::Account => tr("帳號與播放"),
+            Page::Display => tr("顯示"),
+            Page::Lyrics => tr("歌詞"),
             Page::Pv => "PV",
-            Page::Vinyl => "唱片",
-            Page::Mini => "迷你視窗",
-            Page::Viz => "視覺效果",
-            Page::About => "關於與更新",
+            Page::Vinyl => tr("唱片"),
+            Page::Mini => tr("迷你視窗"),
+            Page::Viz => tr("視覺效果"),
+            Page::About => tr("關於與更新"),
         }
     }
 
@@ -756,25 +830,30 @@ impl Page {
     pub fn groups(self) -> &'static [(&'static str, &'static [Item])] {
         use Item as I;
         match self {
-            Page::Account => &[("帳號", &[I::SpotifyStatus]), ("播放", &[I::Device, I::Refresh]), ("Discord", &[I::DiscordPresence])],
-            Page::Display => &[
-                ("封面流", &[I::Sort, I::CoverScale]),
-                ("視窗", &[I::StartFullscreen, I::Screen, I::F11One, I::F11Span, I::CloseToTray, I::TaskbarProgress, I::TaskbarTitle]),
-                ("文字與大小", &[I::FontCjk, I::FontLatin, I::FontScale, I::UiScale]),
-                ("顏色", &[I::Appearance, I::AccentFollow]),
-                ("進階", &[I::FpsLimit]),
-            ],
-            Page::Lyrics => &[("", &[I::LyricsOffset, I::LyricsAutoalign, I::LyricsVerify, I::LyricsWordFill, I::LyricsTraditional, I::Ktv])],
-            Page::Pv => &[
+            Page::Account => const { &[(tk("帳號"), &[I::SpotifyStatus]), (tk("播放"), &[I::Device, I::BuiltinPlayer, I::Browse, I::Refresh]), ("Discord", &[I::DiscordPresence])] },
+            Page::Display => const {
+                &[
+                ("", &[I::Language]),
+                (tk("封面流"), &[I::Sort, I::CoverScale]),
+                (tk("視窗"), &[I::StartFullscreen, I::Screen, I::F11One, I::F11Span, I::CloseToTray, I::TaskbarProgress, I::TaskbarTitle]),
+                (tk("文字與大小"), &[I::FontCjk, I::FontLatin, I::FontScale, I::UiScale]),
+                (tk("顏色"), &[I::Appearance, I::AccentFollow]),
+                (tk("進階"), &[I::FpsLimit]),
+                ]
+            },
+            Page::Lyrics => const { &[("", &[I::LyricsOffset, I::LyricsAutoalign, I::LyricsVerify, I::LyricsWordFill, I::LyricsTraditional, I::Ktv, I::LyricsFold, I::LyricsDisc, I::LyricsFlow])] },
+            Page::Pv => const {
+                &[
                 ("", &[I::LyricsPv, I::LyricsPvV2, I::LyricsPvLook]),
-                ("動態", &[I::LyricsPvMotion, I::LyricsPvBeat, I::LyricsPvIdle]),
-                ("畫面", &[I::LyricsPvDim, I::LyricsPvGrain, I::LyricsPvVignette, I::LyricsPvFx]),
+                (tk("動態"), &[I::LyricsPvMotion, I::LyricsPvBeat, I::LyricsPvIdle]),
+                (tk("畫面"), &[I::LyricsPvDim, I::LyricsPvGrain, I::LyricsPvVignette, I::LyricsPvFx]),
                 ("PV2", &[I::LyricsPvGeo, I::LyricsPvWord, I::LyricsPvCaption, I::LyricsPvCards]),
-            ],
-            Page::Vinyl => &[("", &[I::Vinyl, I::VinylRpm])],
-            Page::Mini => &[("", &[I::MiniEnabled, I::MiniLocked, I::MiniLyrics, I::MiniRecall])],
-            Page::Viz => &[("", &[I::VizEnabled]), ("MilkDrop", &[I::VizFps, I::VizCategory, I::VizShaders])],
-            Page::About => &[("更新", &[I::Version, I::UpdateCheck]), ("", &[I::DataDir, I::About])],
+                ]
+            },
+            Page::Vinyl => const { &[("", &[I::Vinyl, I::VinylRpm])] },
+            Page::Mini => const { &[("", &[I::MiniEnabled, I::MiniLocked, I::MiniLyrics, I::MiniRecall])] },
+            Page::Viz => const { &[("", &[I::VizEnabled]), ("MilkDrop", &[I::VizFps, I::VizCategory, I::VizShaders])] },
+            Page::About => const { &[(tk("更新"), &[I::Version, I::UpdateCheck]), ("", &[I::DataDir, I::About])] },
         }
     }
 
@@ -813,7 +892,7 @@ mod tests {
         for it in ITEMS {
             assert_eq!(all.iter().filter(|x| *x == it).count(), 1, "{it:?}");
         }
-        assert_eq!(all.len(), ITEMS.len() + 28, "多出來的只有外觀、強調色、叫回迷你視窗、兩個字型、字型大小、介面大小、文字 PV 與 PV 分頁共十四列、自動對齊、比對歌詞、逐句補逐字、更新率上限、工作列的進度、曲名與 Discord");
+        assert_eq!(all.len(), ITEMS.len() + 34, "多出來的只有收起左側面板、放大唱片、流動背景、語言、外觀、強調色、叫回迷你視窗、兩個字型、字型大小、介面大小、文字 PV 與 PV 分頁共十四列、自動對齊、比對歌詞、逐句補逐字、更新率上限、工作列的進度、曲名、Discord、內建播放與線上瀏覽");
     }
 
     #[test]

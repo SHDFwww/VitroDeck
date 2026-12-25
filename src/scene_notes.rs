@@ -2,7 +2,10 @@
 //!
 //! 內容是 `RELEASE_NOTES_v<版本>.md` 的條列，編譯時由 `build.rs` 整理後嵌進 exe
 //! （一行一條）。沒有那份檔案的版本不彈。
+//!
+//! 英文讀 `RELEASE_NOTES_v<版本>.en.md`，沒寫的版本英文介面不彈；簡中由繁中轉。
 
+use crate::i18n::{self, Lang, tr, trf};
 use crate::gfx::{self, Gpu, Offscreen};
 use crate::glass::{Glass, Panel};
 use crate::quad::{Quad, QuadRenderer};
@@ -11,6 +14,7 @@ use crate::theme;
 use crate::ui::{Hit, Rect};
 
 const NOTES: &str = include_str!(concat!(env!("OUT_DIR"), "/release_notes.txt"));
+const NOTES_EN: &str = include_str!(concat!(env!("OUT_DIR"), "/release_notes_en.txt"));
 
 const SIZE: f32 = 14.0;
 const LINE: f32 = 21.0;
@@ -20,7 +24,13 @@ const BTN: f32 = 36.0;
 
 /// 這一版的條列
 pub fn items() -> Vec<&'static str> {
-    NOTES.lines().map(str::trim).filter(|l| !l.is_empty()).collect()
+    static CN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let text: &'static str = match i18n::get() {
+        Lang::ZhTw => NOTES,
+        Lang::ZhCn => CN.get_or_init(|| crate::zh::tw2sp(NOTES)),
+        Lang::En => NOTES_EN,
+    };
+    text.lines().map(str::trim).filter(|l| !l.is_empty()).collect()
 }
 
 /// 要不要在這次啟動彈出來：這版有條列，而且比上次看過的新（沒記錄過算看過 0.0.0）。
@@ -89,7 +99,7 @@ pub fn render(
     );
 
     text.begin();
-    let title = format!("更新內容　v{}", crate::config::VERSION);
+    let title = trf("更新內容　v{0}", &[&crate::config::VERSION]);
     text.push(&title, x, l.panel.y + 20.0, theme::ty::TITLE.size, theme::ty::TITLE.line, theme::ink(0.95), 600, None, None);
     crate::ui::button(text, &l.close, "✕", 16.0, 1.0, hover == Some(Hit::CloseNotes));
     let mut y = l.panel.y + 70.0;
@@ -103,7 +113,7 @@ pub fn render(
         text.push(s, x + INDENT, y, SIZE, LINE, theme::ink(0.82), 400, Some(tw), None);
         y += th + GAP;
     }
-    text.push("按任意鍵或點一下關閉", x, l.panel.y + l.panel.h - 30.0, theme::ty::HINT.size, theme::ty::HINT.line,
+    text.push(tr("按任意鍵或點一下關閉"), x, l.panel.y + l.panel.h - 30.0, theme::ty::HINT.size, theme::ty::HINT.line,
               theme::ink(0.32), 400, None, None);
     text.prepare(gpu, w, h)?;
 

@@ -164,7 +164,7 @@ mod tests {
     #[test]
     #[ignore]
     fn live_netease() {
-        let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(12)).build().unwrap();
+        let http = crate::config::http().timeout(std::time::Duration::from_secs(12)).build().unwrap();
         for (artist, title, dur) in [
             ("周杰倫", "晴天", 269_000),
             ("Jay Chou", "七里香", 299_000),

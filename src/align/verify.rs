@@ -12,7 +12,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, anyhow, bail};
+use anyhow::{Context, bail};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
@@ -181,7 +181,7 @@ impl Clip {
             self.count = 0;
         }
         self.end_ms = ms + (stereo.len() / 2) as f64 / 48.0;
-        for f in stereo.chunks_exact(2) {
+        for f in stereo.as_chunks::<2>().0 {
             self.sum += (f[0] + f[1]) / 2.0;
             self.count += 1;
             if self.count == 3 {
@@ -274,13 +274,19 @@ struct CliOffsets {
 
 /// 跑一次 whisper-cli，回傳 JSON 文字。`args` 是除了模型、輸入檔、輸出檔以外的參數
 fn run_raw(dir: &Path, wav: &Path, args: &[&str]) -> anyhow::Result<String> {
+    #[cfg(windows)]
     use std::os::windows::process::CommandExt;
+    #[cfg(windows)]
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    #[cfg(windows)]
     const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
     let base = wav.with_extension("");
     let json = wav.with_extension("json");
     let _ = std::fs::remove_file(&json);
-    let mut child = std::process::Command::new(dir.join(EXE))
+    let mut cmd = std::process::Command::new(dir.join(EXE));
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+    let mut child = cmd
         .arg("-m")
         .arg(dir.join(MODEL_FILE))
         .arg("-f")
@@ -292,7 +298,6 @@ fn run_raw(dir: &Path, wav: &Path, args: &[&str]) -> anyhow::Result<String> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
         .spawn()
         .context("開不起來")?;
     let t = Instant::now();
@@ -406,7 +411,7 @@ fn hex(b: &[u8]) -> String {
 
 /// 邊下載邊算雜湊，500 MB 不進記憶體
 fn download(url: &str, sha256: &str, dst: &Path) -> anyhow::Result<()> {
-    let http = reqwest::blocking::Client::builder().user_agent(config::user_agent()).timeout(Duration::from_secs(3 * 3600)).build()?;
+    let http = crate::config::http().user_agent(config::user_agent()).timeout(Duration::from_secs(3 * 3600)).build()?;
     let mut r = http.get(url).send()?.error_for_status()?;
     let tmp = dst.with_extension("part");
     let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
@@ -430,41 +435,19 @@ fn download(url: &str, sha256: &str, dst: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 從 zip 取出 `wanted` 的檔案（不分資料夾）。項目不多，不值得多一個相依
+/// 從 zip 取出 `wanted` 的檔案（不分資料夾）
 fn unzip(zip: &[u8], dst: &Path) -> anyhow::Result<usize> {
-    let u16le = |i: usize| zip.get(i..i + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
-    let u32le = |i: usize| zip.get(i..i + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
-    let bad = || anyhow!("zip 壞了");
-    let end = (0..zip.len().saturating_sub(21)).rev().find(|&i| zip[i..].starts_with(b"PK\x05\x06")).ok_or_else(bad)?;
-    let count = u16le(end + 10).ok_or_else(bad)?;
-    let mut p = u32le(end + 16).ok_or_else(bad)?;
     let mut done = 0;
-    for _ in 0..count {
-        if !zip.get(p..).is_some_and(|z| z.starts_with(b"PK\x01\x02")) {
-            return Err(bad());
+    crate::unzip::each(zip, |file, src| {
+        if wanted(file) {
+            // exe 先寫成 .part，全部解完才改名：`ready()` 只看 exe 在不在，
+            // 中途被打斷的話不能留下「exe 在、DLL 缺」而被當成裝好了
+            let out = if file == EXE { dst.join(format!("{EXE}.part")) } else { dst.join(file) };
+            std::io::copy(src, &mut std::fs::File::create(out)?)?;
+            done += 1;
         }
-        let method = u16le(p + 10).ok_or_else(bad)?;
-        let size = u32le(p + 20).ok_or_else(bad)?;
-        let (n, x, c) = (u16le(p + 28).ok_or_else(bad)?, u16le(p + 30).ok_or_else(bad)?, u16le(p + 32).ok_or_else(bad)?);
-        let local = u32le(p + 42).ok_or_else(bad)?;
-        let name = String::from_utf8_lossy(zip.get(p + 46..p + 46 + n).ok_or_else(bad)?).replace('\\', "/");
-        p += 46 + n + x + c;
-        let Some(file) = name.rsplit('/').next().filter(|f| wanted(f)) else { continue };
-        let start = local + 30 + u16le(local + 26).ok_or_else(bad)? + u16le(local + 28).ok_or_else(bad)?;
-        let raw = zip.get(start..start + size).ok_or_else(bad)?;
-        // exe 先寫成 .part，全部解完才改名：`ready()` 只看 exe 在不在，
-        // 中途被打斷的話不能留下「exe 在、DLL 缺」而被當成裝好了
-        let out = if file == EXE { dst.join(format!("{EXE}.part")) } else { dst.join(file) };
-        let mut f = std::fs::File::create(out)?;
-        match method {
-            0 => f.write_all(raw)?,
-            8 => {
-                std::io::copy(&mut flate2::read::DeflateDecoder::new(raw), &mut f)?;
-            }
-            m => bail!("zip 的壓縮法 {m}"),
-        }
-        done += 1;
-    }
+        Ok(())
+    })?;
     let part = dst.join(format!("{EXE}.part"));
     if part.exists() {
         std::fs::rename(part, dst.join(EXE))?;

@@ -4,12 +4,17 @@
 //! 每個來源都對不上（2026-11-06 實機碰到）。WASAPI 的 process loopback 可以指定一個程序樹，
 //! 其他程式的聲音進不來。錄不到時（Windows 太舊、Spotify 沒開在這台）照舊用混音。
 
+#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+#[cfg(windows)]
 use wasapi::{AudioClient, Direction, SampleType, StreamMode, WaveFormat};
+#[cfg(windows)]
 use windows::Win32::Foundation::CloseHandle;
+#[cfg(windows)]
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
 
 static WANT: AtomicBool = AtomicBool::new(false);
@@ -26,6 +31,11 @@ pub fn live() -> bool {
     LIVE.load(Ordering::Relaxed)
 }
 
+/// Android 錄不到別的 App 的聲音，不開執行緒（`live` 一直是 false，比對照舊用混音那條）
+#[cfg(not(windows))]
+pub fn start() {}
+
+#[cfg(windows)]
 pub fn start() {
     let _ = std::thread::Builder::new().name("spotcap".into()).spawn(|| {
         let _ = wasapi::initialize_mta();
@@ -47,8 +57,11 @@ pub fn start() {
     });
 }
 
+#[cfg(windows)]
 fn capture() -> anyhow::Result<()> {
-    let pid = spotify_pid().ok_or_else(|| anyhow::anyhow!("找不到 Spotify.exe"))?;
+    // 內建播放在播時錄它，換了就重來
+    let builtin = crate::soloist::pid();
+    let pid = builtin.or_else(spotify_pid).ok_or_else(|| anyhow::anyhow!("找不到 Spotify.exe"))?;
     let fmt = WaveFormat::new(32, 32, &SampleType::Float, 48_000, 2, None);
     let mut client = AudioClient::new_application_loopback_client(pid, true)?;
     client.initialize_client(&fmt, &Direction::Capture, &StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 1_000_000 })?;
@@ -56,7 +69,7 @@ fn capture() -> anyhow::Result<()> {
     let cap = client.get_audiocaptureclient()?;
     client.start_stream()?;
     let mut raw: VecDeque<u8> = VecDeque::with_capacity(1 << 16);
-    while WANT.load(Ordering::Relaxed) {
+    while WANT.load(Ordering::Relaxed) && crate::soloist::pid() == builtin {
         // 沒在播時不給事件，那不是錯誤
         if event.wait_for_event(500).is_err() {
             continue;
@@ -75,7 +88,7 @@ fn capture() -> anyhow::Result<()> {
         if raw.len() < 8 {
             continue;
         }
-        let v: Vec<f32> = raw.make_contiguous().chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        let v: Vec<f32> = raw.make_contiguous().as_chunks().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
         raw.clear();
         LIVE.store(true, Ordering::Relaxed);
         super::spot_audio(q, v);
@@ -85,6 +98,7 @@ fn capture() -> anyhow::Result<()> {
 }
 
 /// Spotify 的主程序：名字是 Spotify.exe，而且父程序不是。音訊在子程序裡，所以要錄整棵樹
+#[cfg(windows)]
 fn spotify_pid() -> Option<u32> {
     let mut all: Vec<(u32, u32, String)> = Vec::new();
     // SAFETY: 快照用完就關，結構的 dwSize 依規定先填好

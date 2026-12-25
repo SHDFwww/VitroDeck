@@ -159,8 +159,33 @@ pub enum Hit {
     AboutLicenses,
     AboutDisconnect,
     CloseAbout,
+    /// 授權全文（[`crate::scene_licenses`]）：關閉、捲動條（值是 0..1）
+    CloseLicenses,
+    LicensesBar(f32),
     /// 更新內容彈窗（[`crate::scene_notes`]）
     CloseNotes,
+    /// 瀏覽面板（[`crate::hub`]）
+    Hub(crate::hub::H),
+    /// 右側的待播清單
+    Side(crate::hub::H),
+    /// 控制列的待播清單。瀏覽開著才有
+    Queue,
+    /// 歌詞頁的歌手、專輯名：打開它的頁面。瀏覽開著才有
+    NowArtist,
+    NowAlbum,
+    /// 控制列的搜尋：電腦版開瀏覽面板，Android 是封面流的搜尋（鍵盤的 /）
+    Search,
+    // 以下只有 Android 有（替鍵盤操作補的按鈕）
+    /// 歌詞頁回封面流（鍵盤的 Esc）
+    LyricsBack,
+    /// 這首歌的歌詞時間 -100 ms／+100 ms／歸零（鍵盤的 [ ] 0）
+    OffsetMinus,
+    OffsetPlus,
+    OffsetReset,
+    /// 歌詞翻譯開關（鍵盤的 T）
+    Translate,
+    /// 設定精靈的 Client ID 欄位：點了跳出系統輸入框
+    SetupInput,
 }
 
 /// 愛心、裝置、音量那一組要的狀態。封面流的控制列與歌詞頁共用。
@@ -267,6 +292,10 @@ pub fn draw_tools(
     let va = if vol_ok { 1.0 } else { 0.35 };
     let v = t.volume.unwrap_or(0) as f32 / 100.0;
     let r = volume;
+    // 窄視窗收掉了
+    if r.w <= 0.0 {
+        return;
+    }
     quads.push(Quad::new(r.x, r.cy() - 2.0, r.w, 4.0).radius(theme::radius::TRACK).color(theme::ink(0.16 * va)));
     if v > 0.0 {
         quads.push(
@@ -407,14 +436,15 @@ pub struct AboutL {
 
 pub fn about(fw: f32, fh: f32) -> AboutL {
     let pw = (fw - 40.0).min(560.0);
-    let ph = 384.0f32.min(fh - 40.0);
-    let panel = Rect::new((fw - pw) * 0.5, ((fh - ph) * 0.5).max(20.0), pw, ph);
+    // 手機橫放很矮：至少要包得住最底下的中斷連結鈕，寧可離畫面上下緣近一點
+    let ph = 384.0f32.min(fh - 40.0).max(358.0f32.min(fh - 16.0));
+    let panel = Rect::new((fw - pw) * 0.5, ((fh - ph) * 0.5).max(8.0), pw, ph);
     let (x, y) = (panel.x + 28.0, panel.y);
     AboutL {
         close: Rect::centred(panel.x + pw - 34.0, panel.y + 32.0, BTN, BTN),
         para_y: [y + 70.0, y + 104.0, y + 158.0],
         guide: Rect::new(x, y + 220.0, 92.0, 30.0),
-        licenses: Rect::new(x + 104.0, y + 220.0, 104.0, 30.0),
+        licenses: Rect::new(x + 104.0, y + 220.0, 140.0, 30.0),
         meta_y: y + 266.0,
         disconnect: Rect::new(x, y + 298.0, pw - 56.0, 40.0),
         panel,
@@ -450,7 +480,11 @@ pub struct SetupL {
     pub input: Rect,
     pub save: Rect,
     /// 錯誤訊息那行
+    pub err_x: f32,
     pub err_y: f32,
+    pub err_w: f32,
+    /// 字級倍率的上限：矮版面每一步的高度是死的，字放太大說明會壓到下一步
+    pub text_k: f32,
 }
 
 /// 一步的高度：標題 20 ＋ 4 ＋ 說明兩行 36 ＋ 10 ＋ 控制項 34 ＋ 步與步之間 18
@@ -461,6 +495,9 @@ pub fn setup(fw: f32, fh: f32) -> SetupL {
     let head = 64.0;
     let pw = (fw * 0.8).min(620.0);
     let ph = head + SETUP_STEP * 3.0 + 22.0 + 30.0;
+    if ph + 40.0 > fh {
+        return setup_short(fw, fh);
+    }
     let panel = Rect::new((fw - pw) * 0.5, ((fh - ph) * 0.5).max(20.0), pw, ph);
     let body_x = panel.x + 22.0 + 30.0 + 12.0;
     let body_w = panel.x + pw - 22.0 - body_x;
@@ -475,7 +512,43 @@ pub fn setup(fw: f32, fh: f32) -> SetupL {
         copy: Rect::new(body_x + field_w + 8.0, ctrl(1), BTN_W, 34.0),
         input: Rect::new(body_x, ctrl(2), field_w, 34.0),
         save: Rect::new(body_x + field_w + 8.0, ctrl(2), BTN_W, 34.0),
+        err_x: body_x,
         err_y: step_y[2] + SETUP_STEP - 12.0,
+        err_w: body_w,
+        text_k: f32::INFINITY,
+        panel,
+        step_y,
+        body_x,
+        body_w,
+    }
+}
+
+/// 畫面太矮（手機橫放）放不下三步直排：說明在左、按鈕與輸入框在右，一步一列
+fn setup_short(fw: f32, fh: f32) -> SetupL {
+    let (head, foot) = (56.0, 26.0);
+    let pw = (fw - 40.0).min(860.0);
+    let step = ((fh - 16.0 - head - foot) / 3.0).min(88.0);
+    let ph = head + step * 3.0 + foot;
+    let panel = Rect::new((fw - pw) * 0.5, ((fh - ph) * 0.5).max(8.0), pw, ph);
+    let body_x = panel.x + 22.0 + 30.0 + 12.0;
+    let right = panel.x + pw - 22.0;
+    let body_w = (right - body_x) * 0.44;
+    let step_y = [0, 1, 2].map(|i| panel.y + head + i as f32 * step);
+    let ctrl_x = body_x + body_w + 20.0;
+    const BTN_W: f32 = 76.0;
+    const CTRL_H: f32 = 40.0;
+    let field_w = right - ctrl_x - BTN_W - 8.0;
+    SetupL {
+        close: Rect::centred(panel.x + pw - 34.0, panel.y + 28.0, BTN, BTN),
+        dashboard: Rect::new(ctrl_x, step_y[0], 160.0, CTRL_H),
+        redirect: Rect::new(ctrl_x, step_y[1], field_w, CTRL_H),
+        copy: Rect::new(right - BTN_W, step_y[1], BTN_W, CTRL_H),
+        input: Rect::new(ctrl_x, step_y[2], field_w, CTRL_H),
+        save: Rect::new(right - BTN_W, step_y[2], BTN_W, CTRL_H),
+        err_x: ctrl_x,
+        err_y: step_y[2] + CTRL_H + 6.0,
+        err_w: right - ctrl_x,
+        text_k: (body_w / 250.0).clamp(1.0, 1.2),
         panel,
         step_y,
         body_x,
@@ -495,7 +568,8 @@ pub fn hit_setup(l: &SetupL, mx: f32, my: f32) -> Option<Hit> {
             return Some(h);
         }
     }
-    None
+    // 電腦版直接打字，不用點
+    (cfg!(target_os = "android") && l.input.contains(mx, my)).then_some(Hit::SetupInput)
 }
 
 // ---------------------------------------------------------------- 搜尋框
@@ -688,6 +762,11 @@ pub struct Flow {
     pub mute: Rect,
     /// 音量滑桿畫出來的範圍（命中區會再放大）
     pub volume: Rect,
+    /// 右段最前面的搜尋與待播（Android 只有搜尋；電腦版開了瀏覽才有，不然是零大小，點不到也不畫）
+    pub search: Rect,
+    pub queue: Rect,
+    /// 進度條兩邊放不放時間（窄視窗不放）
+    pub times: bool,
 }
 
 impl Flow {
@@ -701,7 +780,7 @@ impl Flow {
             &mut self.bar_now, &mut self.bar_main, &mut self.bar_extra, &mut self.bar, &mut self.bar_art,
             &mut self.prev, &mut self.play, &mut self.next, &mut self.progress, &mut self.repeat,
             &mut self.shuffle, &mut self.settings, &mut self.like, &mut self.devices, &mut self.mute,
-            &mut self.volume,
+            &mut self.volume, &mut self.search, &mut self.queue,
         ] {
             r.y += dy;
         }
@@ -727,9 +806,20 @@ pub fn flow(fw: f32, fh: f32, scale: f32) -> Flow {
     const GAP: f32 = 10.0;
     const H: f32 = 64.0;
     let y = fh - PAD - H;
-    let now_w = (fw * 0.24).clamp(220.0, 340.0);
-    // 右段：重複、隨機、裝置、喇叭＋滑桿、設定
-    let extra_w = 8.0 + BTN * 5.0 + VOL_W + 6.0 + 2.0 * 4.0 + 8.0;
+    let mut now_w = (fw * 0.24).clamp(220.0, 340.0);
+    // 右段：重複、隨機、裝置、喇叭＋滑桿、設定。Android 最前面多一顆搜尋（手機沒有 / 鍵），開了瀏覽是搜尋與待播
+    let more = if cfg!(target_os = "android") { 1.0 } else if crate::hub::on() { 2.0 } else { 0.0 };
+    let sb = more * (BTN + 2.0);
+    // 視窗窄（手機放大介面）時中段要留得下傳輸鍵＋一條像樣的進度條：先縮左段，還不夠就收掉音量滑桿（喇叭鍵留著）
+    let avail = fw - PAD * 2.0 - GAP * 2.0;
+    let main_need = 20.0 + BTN * 2.0 + BIG + 4.0 + 18.0 + 92.0 + 160.0 + 20.0;
+    let full_extra = 8.0 + BTN * 5.0 + VOL_W + 6.0 + 2.0 * 4.0 + 8.0 + sb;
+    if avail - now_w - full_extra < main_need {
+        now_w = (avail * 0.26).clamp(150.0, now_w);
+    }
+    let vol_w = if avail - now_w - full_extra < main_need { 0.0 } else { VOL_W };
+    let vol_part = if vol_w > 0.0 { vol_w + 6.0 } else { 0.0 };
+    let extra_w = 8.0 + BTN * 5.0 + vol_part + 2.0 * 4.0 + 8.0 + sb;
     let bar_now = Rect::new(PAD, y, now_w, H);
     let bar_extra = Rect::new(fw - PAD - extra_w, y, extra_w, H);
     let main_x = PAD + now_w + GAP;
@@ -740,7 +830,10 @@ pub fn flow(fw: f32, fh: f32, scale: f32) -> Flow {
     let by = bar_main.cy();
     let scrub_x = tx + BTN * 2.0 + BIG + 4.0 + 18.0;
     let scrub_w = (bar_main.x + bar_main.w - 20.0 - scrub_x).max(60.0);
-    let ex = bar_extra.x + 8.0;
+    // 時間標籤兩邊各佔 46：剩下的進度條太短就不放時間，整段給進度條
+    let times = scrub_w - 92.0 >= 80.0;
+    let gut = if times { 46.0 } else { 0.0 };
+    let ex = bar_extra.x + 8.0 + sb;
 
     Flow {
         cover_px,
@@ -754,16 +847,19 @@ pub fn flow(fw: f32, fh: f32, scale: f32) -> Flow {
         prev: Rect::centred(tx + BTN * 0.5, by, BTN, BTN),
         play: Rect::centred(tx + BTN + 2.0 + BIG * 0.5, by, BIG, BIG),
         next: Rect::centred(tx + BTN * 1.5 + BIG + 4.0, by, BTN, BTN),
-        progress: Rect::new(scrub_x + 46.0, by - 3.0, (scrub_w - 92.0).max(40.0), 6.0),
+        progress: Rect::new(scrub_x + gut, by - 3.0, (scrub_w - gut * 2.0).max(40.0), 6.0),
         pos_x: scrub_x,
         dur_x: scrub_x + scrub_w,
+        times,
         repeat: Rect::centred(ex + BTN * 0.5, by, BTN, BTN),
         shuffle: Rect::centred(ex + BTN * 1.5 + 2.0, by, BTN, BTN),
         devices: Rect::centred(ex + BTN * 2.5 + 4.0, by, BTN, BTN),
         mute: Rect::centred(ex + BTN * 3.5 + 6.0, by, BTN, BTN),
-        volume: Rect::new(ex + BTN * 4.0 + 6.0, by - 7.0, VOL_W, 14.0),
-        settings: Rect::centred(ex + BTN * 4.5 + VOL_W + 6.0 + 8.0, by, BTN, BTN),
+        volume: if vol_w > 0.0 { Rect::new(ex + BTN * 4.0 + 6.0, by - 7.0, vol_w, 14.0) } else { Rect::default() },
+        settings: Rect::centred(ex + BTN * 4.5 + vol_part + 8.0, by, BTN, BTN),
         like: Rect::centred(bar_now.x + bar_now.w - 8.0 - BTN * 0.5, bar_now.cy(), BTN, BTN),
+        search: if more > 0.0 { Rect::centred(bar_extra.x + 8.0 + BTN * 0.5, by, BTN, BTN) } else { Rect::default() },
+        queue: if more > 1.0 { Rect::centred(bar_extra.x + 10.0 + BTN * 1.5, by, BTN, BTN) } else { Rect::default() },
     }
 }
 
@@ -820,12 +916,15 @@ pub fn hit_flow(l: &Flow, n: usize, centre: f32, mx: f32, my: f32) -> Option<Hit
         (l.like, Hit::Like),
         (l.devices, Hit::Devices),
         (l.mute, Hit::Mute),
+        (l.search, Hit::Search),
+        (l.queue, Hit::Queue),
     ] {
         if r.contains(mx, my) {
             return Some(h);
         }
     }
-    if l.volume.grow(4.0).contains(mx, my) {
+    // 窄視窗收掉滑桿時是零大小，放大命中區會變成左上角一小塊，要擋掉
+    if l.volume.w > 0.0 && l.volume.grow(4.0).contains(mx, my) {
         return Some(Hit::Volume(slider_t(&l.volume, mx)));
     }
     if l.progress.grow(10.0).contains(mx, my) {
@@ -867,6 +966,9 @@ const SPAN: i32 = 7;
 /// 播放鍵是白色實心圓，比旁邊那幾顆大一圈。
 pub struct NowL {
     pub art: Rect,
+    /// 曲名、演出者、專輯那一塊的左緣與寬度（一般在封面底下同寬；矮視窗排在封面右邊）
+    pub text_x: f32,
+    pub text_w: f32,
     /// 進度條畫出來只有 4px 高，命中區要放大到能點
     pub progress: Rect,
     pub title_y: f32,
@@ -884,6 +986,12 @@ pub struct NowL {
     pub mute: Rect,
     pub volume: Rect,
     pub settings: Rect,
+    /// 第三排（只有 Android）：返回、翻譯、歌詞時間 −／歸零／＋。電腦版是零大小
+    pub back: Rect,
+    pub trans: Rect,
+    pub off_minus: Rect,
+    pub off_reset: Rect,
+    pub off_plus: Rect,
     /// 右欄：歌詞的左緣、寬度、當前句的中線
     pub lyrics_x: f32,
     pub lyrics_w: f32,
@@ -901,8 +1009,8 @@ pub struct NowL {
 /// **整欄是垂直置中的，不是「封面置中再往下長」** —— 我原本寫成後者，
 /// 專輯名那行就會壓在進度條上。行高要算進去，`ay` 才會對。
 pub fn now(fw: f32, fh: f32) -> NowL {
-    let art_px = (fh * 0.42).min(fw * 0.26);
-    let ax = fw * 0.09;
+    let mut art_px = (fh * 0.42).min(fw * 0.26);
+    let mut ax = fw * 0.09;
     // 垂直方向照 CSS：`#np-left` 是 flex column、gap 22，再加上各段自己的 margin。
     // 曲名 30px 行高 1.25；演出者 17px、上距 8；專輯 13.5px、上距 4（行高 normal ≈ 1.33）。
     // 進度條 3px；時間 11.5px、margin-top -14（＝離進度條 8）；
@@ -911,17 +1019,37 @@ pub fn now(fw: f32, fh: f32) -> NowL {
     let text_h = 37.5 + 8.0 + 23.0 + 4.0 + 18.0; // 曲名＋演出者＋專輯
     const TIMES_H: f32 = 15.0;
     // 傳輸鍵與工具列兩排也算進去，整欄才會真的置中
-    let column = art_px + GAP + text_h + GAP + 3.0 + 8.0 + TIMES_H + 16.0 + 54.0 + 12.0 + 40.0;
-    let ay = ((fh - column) * 0.5).max(24.0);
-    let title_y = ay + art_px + GAP;
-    let artist_y = title_y + 37.5 + 8.0;
-    let album_y = artist_y + 23.0 + 4.0;
-    let progress_y = album_y + 18.0 + GAP;
+    // Android 多一排替鍵盤操作補的按鈕
+    let extra_row = if cfg!(target_os = "android") { 12.0 + 40.0 } else { 0.0 };
+    let below = 3.0 + 8.0 + TIMES_H + 16.0 + 54.0 + 12.0 + 40.0 + extra_row;
+    let column = art_px + GAP + text_h + GAP + below;
     // 傳輸鍵那一排：40 / 40 / 54（播放鍵，左右各留 6）/ 40 / 40，間距 10
     const B: f32 = 40.0;
     const BIG: f32 = 54.0;
     let row_w = B * 4.0 + 10.0 * 4.0 + BIG + 12.0;
-    let row_cx = ax + art_px * 0.5;
+    // 視窗矮到整欄放不下（手機橫放、介面放大）：精簡排法 —— 封面縮小放左上，
+    // 曲名、演出者、專輯排在封面右邊，欄寬改成傳輸鍵那一排的寬度
+    let compact = column + 48.0 > fh;
+    let (col_w, text_x, ay, title_y);
+    if compact {
+        art_px = text_h + 6.0;
+        ax = fw * 0.06;
+        col_w = row_w;
+        text_x = ax + art_px + 14.0;
+        let h = art_px + 18.0 + below;
+        ay = ((fh - h) * 0.5).max(8.0);
+        title_y = ay + (art_px - text_h) * 0.5;
+    } else {
+        col_w = art_px;
+        text_x = ax;
+        ay = ((fh - column) * 0.5).max(24.0);
+        title_y = ay + art_px + GAP;
+    }
+    let text_w = ax + col_w - text_x;
+    let artist_y = title_y + 37.5 + 8.0;
+    let album_y = artist_y + 23.0 + 4.0;
+    let progress_y = if compact { ay + art_px + 18.0 } else { album_y + 18.0 + GAP };
+    let row_cx = ax + col_w * 0.5;
     let row_y = progress_y + 3.0 + 8.0 + TIMES_H + 16.0 + BIG * 0.5;
     let x0 = row_cx - row_w * 0.5;
     // 工具列拉滿整欄：愛心、裝置靠左，齒輪貼右緣，音量滑桿吃掉中間（`.vol { flex: 1 }`）。
@@ -929,7 +1057,11 @@ pub fn now(fw: f32, fh: f32) -> NowL {
     let tools_y = row_y + BIG * 0.5 + 12.0 + B * 0.5;
     let t0 = ax;
     let vol_x = t0 + B * 3.0 + 6.0 * 2.0 + 2.0 + 2.0;
-    let vol_r = ax + art_px - B - 6.0 - 8.0;
+    let vol_r = ax + col_w - B - 6.0 - 8.0;
+    // 第三排：返回靠左；翻譯、−、歸零、＋靠右（間距 6）
+    let x_y = tools_y + B + 12.0;
+    let xr = ax + col_w;
+    let row3 = |i: f32| if extra_row > 0.0 { Rect::centred(xr - B * (i + 0.5) - 6.0 * i, x_y, B, B) } else { Rect::default() };
 
     // 沒有歌詞時的說明，數字照 CSS 的 `.lyric-empty`：標題 clamp(20px,1.8vw,28px)、
     // 副標 clamp(14px,1.15vw,18px) 上距 10、按鈕 12px 字＋8/14 留白、上距 18。
@@ -945,8 +1077,10 @@ pub fn now(fw: f32, fh: f32) -> NowL {
     // 歌詞接在左欄後面，不是固定在寬度的 44%：封面是照高度縮的，
     // 超寬螢幕（3440x1377）上固定比例會讓中間空出 600 多 px，歌詞看起來擠到右邊。
     // 間距照 CSS 的 gap 5vw，但不超過高度的 15%（一般 16:10、16:9 跟原本差不多）。
-    let lyrics_x = (ax + art_px + (fw * 0.09).min(fh * 0.15)).min(fw * 0.44);
+    let lyrics_x = (ax + col_w + (fw * 0.09).min(fh * 0.15)).min(fw * 0.44).max(ax + col_w + 24.0);
     NowL {
+        text_x,
+        text_w,
         lyrics_x,
         lyrics_w: fw * 0.92 - lyrics_x,
         lyrics_mid,
@@ -956,7 +1090,7 @@ pub fn now(fw: f32, fh: f32) -> NowL {
         empty_sub_y,
         lrclib: Rect::new(lyrics_x, empty_sub_y + empty_sub * 1.6 + 18.0, BTN_W, BTN_H),
         art: Rect::new(ax, ay, art_px, art_px),
-        progress: Rect::new(ax, progress_y, art_px, 3.0),
+        progress: Rect::new(ax, progress_y, col_w, 3.0),
         title_y,
         artist_y,
         album_y,
@@ -970,8 +1104,54 @@ pub fn now(fw: f32, fh: f32) -> NowL {
         devices: Rect::centred(t0 + B * 1.5 + 6.0, tools_y, B, B),
         mute: Rect::centred(t0 + B * 2.5 + 12.0, tools_y, B, B),
         volume: Rect::new(vol_x, tools_y - 7.0, (vol_r - vol_x).max(40.0), 14.0),
-        settings: Rect::centred(ax + art_px - B * 0.5, tools_y, B, B),
+        settings: Rect::centred(ax + col_w - B * 0.5, tools_y, B, B),
+        back: if extra_row > 0.0 { Rect::centred(ax + B * 0.5, x_y, B, B) } else { Rect::default() },
+        off_plus: row3(0.0),
+        off_reset: row3(1.0),
+        off_minus: row3(2.0),
+        trans: row3(3.0),
     }
+}
+
+/// 左欄收起來時唱片縮在左上角：離邊多遠、邊長
+pub fn art_corner(fh: f32) -> (f32, f32) {
+    (26.0, (fh * 0.15).clamp(84.0, 150.0))
+}
+
+/// 一般歌詞頁的字級：CSS 的 clamp(30px, 3.3vw, 52px)
+pub fn lyric_size(fw: f32) -> f32 {
+    (fw * 0.033).clamp(30.0, 52.0)
+}
+
+/// 左欄收起來之後歌詞的左緣與寬度。一欄約 22 個全形字、擺在畫面正中間；放不下就貼著左上角的唱片，
+/// 右緣跟平常一樣。超寬螢幕本來就差不多在中間，不會被拉到最左邊去。`em` 是歌詞實際的字級（含字型大小設定）
+pub fn lyrics_folded(l: &NowL, fw: f32, fh: f32, em: f32) -> (f32, f32) {
+    let (m, s) = art_corner(fh);
+    let x = ((fw - 22.0 * em) * 0.5).max(m + s + 24.0).min(l.lyrics_x);
+    (x, l.lyrics_x + l.lyrics_w - x)
+}
+
+/// 左欄收起來時，放大擺在右邊的唱片（設定「收起時放大唱片」）那一格。唱片的圓心落在畫面右緣，剛好露出半張；
+/// 方形封面切掉難看，整張放得下。畫面不夠寬就回 `None`，照舊縮在左上角
+pub fn art_big(fw: f32, fh: f32, vinyl: bool) -> Option<Rect> {
+    if fw < fh * 1.3 {
+        return None;
+    }
+    Some(if vinyl {
+        // 唱片中心在這一格寬的 43%、高的 57%（`vinyl::CX`、`CY`）
+        let s = fh * 1.12;
+        Rect::new(fw - s * 0.43, fh * 0.5 - s * 0.57, s, s)
+    } else {
+        let s = (fh * 0.62).min(fw * 0.34);
+        Rect::new(fw * 0.95 - s, (fh - s) * 0.5, s, s)
+    })
+}
+
+/// 大唱片在右邊時歌詞的左緣與寬度：擺在唱片左邊剩下的地方中間，一欄一樣約 22 個全形字
+pub fn lyrics_beside(l: &NowL, fw: f32, em: f32, big: &Rect) -> (f32, f32) {
+    let right = big.x - fw * 0.035;
+    let x = ((right - 22.0 * em) * 0.5).max(fw * 0.05).min(l.lyrics_x);
+    (x, right - x)
 }
 
 /// `no_lyrics`：右欄正在顯示「不知道這首的歌詞」，那顆「前往 LRCLIB」才存在。
@@ -990,6 +1170,11 @@ pub fn hit_now(l: &NowL, _bar_alpha: f32, no_lyrics: bool, mx: f32, my: f32) -> 
         (l.devices, Hit::Devices),
         (l.mute, Hit::Mute),
         (l.settings, Hit::Settings),
+        (l.back, Hit::LyricsBack),
+        (l.trans, Hit::Translate),
+        (l.off_minus, Hit::OffsetMinus),
+        (l.off_reset, Hit::OffsetReset),
+        (l.off_plus, Hit::OffsetPlus),
     ] {
         if r.contains(mx, my) {
             return Some(h);
@@ -1058,6 +1243,26 @@ pub fn hit_viz(l: &VizL, bar_alpha: f32, mx: f32, my: f32) -> Option<Hit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 手機橫放約 914×411（100%）、831×374（110%），小一點的手機還會更矮：要點的東西都要在面板裡、互不重疊
+    #[test]
+    fn 設定精靈與關於在手機高度放得下() {
+        let inside = |p: &Rect, r: &Rect| r.x >= p.x && r.y >= p.y && r.x + r.w <= p.x + p.w && r.y + r.h <= p.y + p.h;
+        for (fw, fh) in [(914.0, 411.0), (831.0, 374.0), (720.0, 340.0), (1280.0, 720.0)] {
+            let l = setup(fw, fh);
+            assert!(inside(&Rect::new(0.0, 0.0, fw, fh), &l.panel), "{fw}x{fh} 面板超出畫面");
+            let all = [&l.close, &l.dashboard, &l.redirect, &l.copy, &l.input, &l.save];
+            for (i, r) in all.iter().enumerate() {
+                assert!(inside(&l.panel, r), "{fw}x{fh} 第 {i} 個超出面板");
+                assert!(all[..i].iter().all(|o| !o.overlaps(r)), "{fw}x{fh} 第 {i} 個疊到別的");
+            }
+            assert!(l.err_y + 18.0 <= l.panel.y + l.panel.h, "{fw}x{fh} 錯誤訊息超出面板");
+        }
+        for (fw, fh) in [(914.0, 411.0), (831.0, 374.0), (1280.0, 720.0)] {
+            let l = about(fw, fh);
+            assert!(inside(&Rect::new(0.0, 0.0, fw, fh), &l.panel) && inside(&l.panel, &l.disconnect), "{fw}x{fh}");
+        }
+    }
 
     #[test]
     fn 選單的列點得到而且星號跟列分得開() {
@@ -1161,6 +1366,37 @@ mod tests {
     }
 
     #[test]
+    fn 左欄收起來時歌詞往左移而且不壓到唱片() {
+        // 手機橫放（110%、100%）、預設視窗、1080p、1440p、超寬
+        for (fw, fh) in [(831.0, 374.0), (914.0, 411.0), (1280.0, 800.0), (1920.0, 1080.0), (2560.0, 1440.0), (3440.0, 1440.0)] {
+            let n = now(fw, fh);
+            let (x, w) = lyrics_folded(&n, fw, fh, lyric_size(fw));
+            let (m, s) = art_corner(fh);
+            assert!(x >= m + s + 20.0, "{fw}x{fh} 歌詞壓到左上角的唱片");
+            assert!(x <= n.lyrics_x && w >= n.lyrics_w, "{fw}x{fh} 收起來反而變窄");
+            assert!((x + w - (n.lyrics_x + n.lyrics_w)).abs() < 0.01, "{fw}x{fh} 右緣跑掉");
+        }
+    }
+
+    #[test]
+    fn 大唱片在右邊時歌詞不壓到它而且欄寬夠用() {
+        for vinyl in [true, false] {
+            for (fw, fh) in [(831.0, 374.0), (914.0, 411.0), (1280.0, 800.0), (1920.0, 1080.0), (2560.0, 1440.0), (3440.0, 1440.0)] {
+                let n = now(fw, fh);
+                let big = art_big(fw, fh, vinyl).unwrap();
+                let (x, w) = lyrics_beside(&n, fw, lyric_size(fw), &big);
+                assert!(x > 0.0 && x + w < big.x, "{fw}x{fh} 歌詞壓到大唱片");
+                assert!(w >= 14.0 * lyric_size(fw), "{fw}x{fh} 歌詞欄剩太窄：{w}");
+                if vinyl {
+                    assert!((big.x + big.w * 0.43 - fw).abs() < 0.01, "圓心要在畫面右緣");
+                }
+            }
+        }
+        // 直向、接近正方形的視窗放不下
+        assert!(art_big(800.0, 800.0, true).is_none());
+    }
+
+    #[test]
     fn 前往_lrclib_只在沒歌詞時存在() {
         let n = now(1280.0, 800.0);
         let (x, y) = (n.lrclib.cx(), n.lrclib.cy());
@@ -1250,4 +1486,10 @@ mod tests {
         // 三段加起來大致鋪滿（左右各留 14 的邊）
         assert!((f.bar_extra.x + f.bar_extra.w - (1280.0 - 14.0)).abs() < 0.5);
     }
+}
+
+/// 進度條把手的直徑。手機上拖著的時候放大到 20（約 3.5 mm，跟系統滑桿按住時差不多），
+/// 原本的 11～12 在手機上只有 2 mm，整顆被手指蓋住
+pub fn seek_knob(base: f32, dragging: bool) -> f32 {
+    if cfg!(target_os = "android") && dragging { 20.0 } else { base }
 }

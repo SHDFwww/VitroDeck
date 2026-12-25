@@ -3,6 +3,7 @@
 //! Spotify 條款 I.1.c 要求提供容易找到的「中斷連結」；II 也要求講清楚
 //! 這是第三方程式、跟 Spotify 無關。兩件事都在這一頁。
 
+use crate::i18n::{tk, tr};
 use crate::gfx::{self, Gpu, Offscreen};
 use crate::glass::{Glass, Panel};
 use crate::quad::{Quad, QuadRenderer};
@@ -10,10 +11,17 @@ use crate::text::Text;
 use crate::theme;
 use crate::ui::{self, Hit};
 
+#[cfg(target_os = "android")]
 const PARAS: [&str; 3] = [
-    "VitroDeck 是第三方程式，與 Spotify 無關聯、未經其背書。",
-    "曲目資訊來自 Windows 系統媒體控制；專輯與封面來自 Spotify Web API；歌詞來自 LRCLIB。",
-    "所有資料（授權權杖、收藏快取、歌詞）都只存在你自己的電腦上，不會傳送到任何第三方伺服器。",
+    tk("VitroDeck 是第三方程式，與 Spotify 無關聯、未經其背書。"),
+    tk("曲目資訊來自手機的媒體通知；專輯與封面來自 Spotify Web API；歌詞來自 LRCLIB。"),
+    tk("所有資料（授權權杖、收藏快取、歌詞）都只存在這支手機上，不會傳送到任何第三方伺服器。"),
+];
+#[cfg(not(target_os = "android"))]
+const PARAS: [&str; 3] = [
+    tk("VitroDeck 是第三方程式，與 Spotify 無關聯、未經其背書。"),
+    tk("曲目資訊來自 Windows 系統媒體控制；專輯與封面來自 Spotify Web API；歌詞來自 LRCLIB。"),
+    tk("所有資料（授權權杖、收藏快取、歌詞）都只存在你自己的電腦上，不會傳送到任何第三方伺服器。"),
 ];
 
 /// `confirm`：中斷連結鈕按過一次，等第二次確認。
@@ -55,18 +63,18 @@ pub fn render(
     );
 
     text.begin();
-    text.push("關於", x, l.panel.y + 20.0, theme::ty::TITLE.size, theme::ty::TITLE.line, theme::ink(0.95), 600, None, None);
+    text.push(tr("關於"), x, l.panel.y + 20.0, theme::ty::TITLE.size, theme::ty::TITLE.line, theme::ink(0.95), 600, None, None);
     ui::button(text, &l.close, "✕", 16.0, 1.0, hover == Some(Hit::CloseAbout));
     for (i, p) in PARAS.iter().enumerate() {
         // 第一段是聲明，比其他兩段亮一點
         let (a, wt) = if i == 0 { (0.92, 500) } else { (0.70, 400) };
-        text.push(p, x, l.para_y[i], 14.0, 21.0, theme::ink(a), wt, Some(tw), None);
+        text.push(tr(p), x, l.para_y[i], 14.0, 21.0, theme::ink(a), wt, Some(tw), None);
     }
 
     // 兩個連結：底下一條細線，滑過去變亮
     for (r, label, hit) in [
-        (l.guide, "使用教學", Hit::AboutGuide),
-        (l.licenses, "第三方授權", Hit::AboutLicenses),
+        (l.guide, tr("使用教學"), Hit::AboutGuide),
+        (l.licenses, tr("第三方授權"), Hit::AboutLicenses),
     ] {
         let hot = hover == Some(hit);
         let (lw, _) = text.measure(label, theme::ty::BODY_S.size, theme::ty::BODY_S.line, None);
@@ -92,15 +100,16 @@ pub fn render(
     };
     quads.push(Quad::new(r.x, r.y, r.w, r.h).radius(12.0).color(fill));
     let label = if confirm {
-        "再按一次確認：登出，並刪除收藏快取與歌詞快取"
+        tr("再按一次確認：登出，並刪除收藏快取與歌詞快取")
     } else {
-        "中斷 Spotify 連結並刪除本機資料"
+        tr("中斷 Spotify 連結並刪除本機資料")
     };
     let label = text.fit_weight(label, 14.0, 20.0, r.w - 24.0, 500);
     let (lw, _) = text.measure(&label, theme::ty::BODY_S.size, theme::ty::BODY_S.line, None);
     text.push(&label, r.cx() - lw * 0.5, r.cy() - 10.0, theme::ty::BODY_S.size, theme::ty::BODY_S.line, theme::ink(0.95), 500, None, None);
 
-    text.push("I 或 Esc 關閉", x, l.panel.y + l.panel.h - 30.0, theme::ty::HINT.size, theme::ty::HINT.line,
+    #[cfg(not(target_os = "android"))]
+    text.push(tr("I 或 Esc 關閉"), x, l.panel.y + l.panel.h - 30.0, theme::ty::HINT.size, theme::ty::HINT.line,
               theme::ink(0.32), 400, None, None);
     text.prepare(gpu, w, h)?;
 

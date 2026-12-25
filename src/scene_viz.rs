@@ -3,6 +3,7 @@
 //! 主體由 [`crate::viz`] 的 MilkDrop 引擎畫；preset 還在載入時退回頻譜長條，
 //! 這樣一進視圖就有東西看，不會空幾百毫秒。
 
+use crate::i18n::tr;
 use crate::audio;
 use crate::gfx::{self, Gpu, Offscreen};
 use crate::glass::{Glass, Panel};
@@ -51,7 +52,7 @@ pub fn render(
     // 神燈吸走了，提示放在裡面的話，使用者真正盯著畫面發呆的時候反而看不到。
     // 位置與用語照 web 版的 `#viz-msg`。
     if spec.lock().map(|s| s.quiet(viz.entered)).unwrap_or(false) {
-        let msg = "沒有偵測到聲音。確認 Spotify 正在這台裝置播放。";
+        let msg = tr("沒有偵測到聲音。確認 Spotify 正在這台裝置播放。");
         let (mw, _) = text.measure(msg, theme::ty::BODY_S.size, theme::ty::BODY_S.line, None);
         let (x, y) = ((fw - mw) * 0.5, fh * 0.5 - 10.0);
         // 底下是 MilkDrop，什麼顏色都可能出現 —— 墊一層字影才讀得到
@@ -101,7 +102,7 @@ pub fn render(
         // 下面那排上，要截斷才行。
         // 鎖住的話後面接一段綠色的「· 已鎖定」（web 版的 `.locked::after`）。
         // 顏色不同就得分兩段畫，寬度一起算才置中得對。
-        let lock = if viz.locked { " · 已鎖定" } else { "" };
+        let lock = if viz.locked { tr(" · 已鎖定") } else { "" };
         // 量寬要用跟畫的時候一樣的字重（500），不然名字比量的寬，
         // 會把後面接的「 · 已鎖定」蓋掉一截
         let (lw, _) = text.measure_weight(lock, 16.0, 21.0, None, 500);

@@ -5,6 +5,7 @@
 //! 唱得快的段落偏向衝擊、故障、普普、復古，慢的偏向浮遊、紙本、電影；副歌不用打字、電影。
 //! 跟構圖一樣只看歌詞與曲目，同一首歌每次播換的地方、換成什麼都一樣。
 
+use crate::i18n::tr;
 use super::layout::{Enter, Exit, Template};
 use super::plan::Part;
 use super::scene::Scene;
@@ -62,16 +63,16 @@ impl Look {
 
     pub fn name(self) -> &'static str {
         match self {
-            Look::Neon => "霓虹",
-            Look::Paper => "紙本",
-            Look::Impact => "衝擊",
-            Look::Glitch => "故障",
-            Look::Drift => "浮遊",
-            Look::Type => "打字",
-            Look::Pop => "普普",
-            Look::Sign => "燈管",
-            Look::Cinema => "電影",
-            Look::Retro => "復古",
+            Look::Neon => tr("霓虹"),
+            Look::Paper => tr("紙本"),
+            Look::Impact => tr("衝擊"),
+            Look::Glitch => tr("故障"),
+            Look::Drift => tr("浮遊"),
+            Look::Type => tr("打字"),
+            Look::Pop => tr("普普"),
+            Look::Sign => tr("燈管"),
+            Look::Cinema => tr("電影"),
+            Look::Retro => tr("復古"),
         }
     }
 }

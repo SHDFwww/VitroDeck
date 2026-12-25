@@ -2,6 +2,7 @@
 //!
 //! 版面跟設定面板共用（[`ui::devices`]），差別只在每一列的內容。
 
+use crate::i18n::{tr, trf};
 use crate::gfx::{self, Gpu, Offscreen};
 use crate::glass::{Glass, Panel};
 use crate::quad::{Quad, QuadRenderer};
@@ -62,16 +63,16 @@ pub fn render(
         quads.set_fx(content, 0.0);
         text.set_fx(content, 0.0);
     }
-    text.push("播放裝置", l.panel.x + theme::space::PANEL_X, l.panel.y + theme::space::PANEL_TITLE_Y, theme::ty::TITLE.size, theme::ty::TITLE.line,
+    text.push(tr("播放裝置"), l.panel.x + theme::space::PANEL_X, l.panel.y + theme::space::PANEL_TITLE_Y, theme::ty::TITLE.size, theme::ty::TITLE.line,
               theme::ink(0.95), 600, None, None);
     ui::button(text, &l.close, "✕", 16.0, 1.0, hover == Some(Hit::CloseDevices));
 
     if devs.is_empty() {
         let r = l.rows[0];
         let msg = match list {
-            None => "正在找裝置…".to_string(),
-            Some(Err(e)) => format!("抓不到裝置清單：{e}"),
-            Some(Ok(_)) => "沒有可用裝置。先在手機或桌面版 Spotify 播一下任何東西。".to_string(),
+            None => tr("正在找裝置…").to_string(),
+            Some(Err(e)) => trf("抓不到裝置清單：{0}", &[e]),
+            Some(Ok(_)) => tr("沒有可用裝置。先在手機或桌面版 Spotify 播一下任何東西。").to_string(),
         };
         let msg = text.fit(&msg, 14.0, 20.0, r.w - 28.0);
         text.push(&msg, r.x + 14.0, r.cy() - 10.0, theme::ty::BODY_S.size, theme::ty::BODY_S.line,
@@ -106,7 +107,9 @@ pub fn render(
         text.push(&d.kind, right - kw, r.cy() - 9.0, theme::ty::CAPTION.size, theme::ty::CAPTION.line,
                   theme::ink(0.45), 400, None, None);
     }
-    text.push("↑↓ 選　Enter／數字鍵 切換　Esc 關", l.panel.x + 22.0,
+    // 鍵盤提示：手機沒有鍵盤，不放
+    #[cfg(not(target_os = "android"))]
+    text.push(tr("↑↓ 選　Enter／數字鍵 切換　Esc 關"), l.panel.x + 22.0,
               l.panel.y + l.panel.h - 26.0, theme::ty::HINT.size, theme::ty::HINT.line,
               theme::ink(0.32), 400, None, None);
     quads.set_fx(1.0, 0.0);

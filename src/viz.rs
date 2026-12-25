@@ -8,6 +8,7 @@
 //!     才加的，沒有著色器的就是 2001 年那一代
 //!   - 我的最愛存在 `config.json` 的 `viz_favourites`，存的是 preset 名稱
 
+use crate::i18n::{tr, trf};
 use std::sync::mpsc::Receiver;
 
 use crate::audio;
@@ -115,71 +116,7 @@ impl BlendPipe {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Category {
-    All,
-    /// 沒有逐像素著色器 —— MilkDrop 1 那一代的純網格變形
-    Retro,
-    /// 有著色器但不長
-    Mid,
-    /// 著色器長度在中位數以上
-    Flashy,
-    Fav,
-}
-
-impl Category {
-    pub fn label(self) -> &'static str {
-        match self {
-            // 用語與順序照 web 版 viz.js 的 CATS，兩邊的設定面板講的是同一件事
-            Category::All => "全部",
-            Category::Fav => "最愛",
-            Category::Retro => "復古",
-            Category::Mid => "經典",
-            Category::Flashy => "炫技",
-        }
-    }
-    pub fn next(self) -> Self {
-        match self {
-            Category::All => Category::Fav,
-            Category::Fav => Category::Retro,
-            Category::Retro => Category::Mid,
-            Category::Mid => Category::Flashy,
-            Category::Flashy => Category::All,
-        }
-    }
-    fn parse(s: &str) -> Self {
-        match s {
-            "retro" => Category::Retro,
-            "mid" => Category::Mid,
-            "flashy" => Category::Flashy,
-            "fav" => Category::Fav,
-            _ => Category::All,
-        }
-    }
-    /// 設定面板要從設定檔的字串反推目前是哪一個。
-    pub fn parse_pub(s: &str) -> Self {
-        Self::parse(s)
-    }
-    /// 倒著轉。設定面板的左右鍵與滾輪要用。
-    pub fn prev(self) -> Self {
-        match self {
-            Category::All => Category::Flashy,
-            Category::Fav => Category::All,
-            Category::Retro => Category::Fav,
-            Category::Mid => Category::Retro,
-            Category::Flashy => Category::Mid,
-        }
-    }
-    pub fn key(self) -> &'static str {
-        match self {
-            Category::All => "all",
-            Category::Retro => "retro",
-            Category::Mid => "mid",
-            Category::Flashy => "flashy",
-            Category::Fav => "fav",
-        }
-    }
-}
+pub use crate::viz_cat::Category;
 
 struct Entry {
     name: String,
@@ -302,7 +239,7 @@ impl Viz {
             sound: Sound::default(),
             assets: None,
             rng: 0x9E37_79B9_7F4A_7C15,
-            message: "正在載入 preset…".into(),
+            message: tr("正在載入 preset…").into(),
             entered: std::time::Instant::now(),
         }
     }
@@ -328,7 +265,7 @@ impl Viz {
         let Ok(list) = rx.try_recv() else { return };
         self.rx = None;
         if list.is_empty() {
-            self.message = "找不到 preset —— 先跑一次 --extract-presets".into();
+            self.message = tr("找不到 preset —— 先跑一次 --extract-presets").into();
             return;
         }
 
@@ -388,7 +325,7 @@ impl Viz {
             // 這個分類是空的（最愛還沒加東西），退回全部
             q = (0..self.items.len()).collect();
             if self.cat == Category::Fav {
-                self.message = "我的最愛還是空的，先播全部".into();
+                self.message = tr("我的最愛還是空的，先播全部").into();
             }
         }
         for i in (1..q.len()).rev() {
@@ -501,11 +438,11 @@ impl Viz {
         }
         if let Some(i) = self.favourites.iter().position(|f| f == &name) {
             self.favourites.remove(i);
-            self.message = format!("已移出我的最愛：{name}");
+            self.message = trf("已移出我的最愛：{0}", &[&name]);
             false
         } else {
             self.favourites.push(name.clone());
-            self.message = format!("已加入我的最愛：{name}");
+            self.message = trf("已加入我的最愛：{0}", &[&name]);
             true
         }
     }

@@ -4,8 +4,9 @@
 //! 有 `words`（LyricsPlus 那條來源）而且設定開著逐字的話，正在唱的那行
 //! 會有掃光。
 
-use crate::gfx::{self, Gpu, Offscreen};
-use crate::glass::Glass;
+use crate::canvas::Canvas;
+use crate::i18n::tr;
+use crate::gfx;
 use crate::lyrics::Lyrics;
 use crate::quad::{Quad, QuadRenderer};
 use crate::text::Text;
@@ -35,6 +36,8 @@ pub struct Now<'a> {
     /// 第二排的愛心與音量
     pub tools: ui::Tools,
     pub vol_drag: bool,
+    /// 正在拖進度條（手機上把手放大）
+    pub seek_drag: bool,
     /// 唱片模式。`None` 就是原本的方形封面
     pub vinyl: Option<&'a crate::vinyl::Vinyl>,
     /// 背景換歌時的交叉淡化：上一張與它還剩多少（1 → 0）
@@ -45,6 +48,117 @@ pub struct Now<'a> {
     /// 曲名、歌手、專輯放不下時來回捲動的時鐘（秒，換歌歸零）。`None` 停在開頭（截圖）
     pub roll: Option<f32>,
     pub fx: NowFx,
+    /// 一般歌詞頁的左欄收起來多少（0 = 都在，1 = 整欄淡掉、唱片縮到左上角、歌詞移過去）。
+    /// 設定「自動收起左側面板」沒開就一直是 0
+    pub fold: f32,
+    /// 收起來時唱片放大擺在右邊（設定「收起時放大唱片」），不縮在左上角。PV 演出時不算
+    pub big: bool,
+    /// 流動背景（設定「流動背景」）。`None` 就是原本那張不動的
+    pub flow: Option<Flow>,
+}
+
+/// 流動背景這一幀要的東西
+#[derive(Clone, Copy, Debug)]
+pub struct Flow {
+    /// 流了幾秒（暫停時不走）
+    pub t: f64,
+    /// 封面的主要色相（[`hues`]），換歌時補間過
+    pub hues: Hues,
+}
+
+/// 四個主要顏色的色相與彩度，OKLab 的 (a, b)，由多到少。明暗不看封面，見 [`flow_blobs`]
+pub type Hues = [[f32; 2]; 4];
+/// 還沒取到、或解不開：灰階
+pub const HUES_NONE: Hues = [[0.0; 2]; 4];
+
+/// 從封面取流動背景用的顏色。`px` 是縮小後的 RGBA8（`mini::small_pixels`）。
+/// 封面顏色不夠四種就拿有的往兩旁偏一點補，單色封面也要有層次；灰階的回傳全 0
+pub fn hues(px: &[u8]) -> Hues {
+    use std::f32::consts::{PI, TAU};
+    const BINS: usize = 12;
+    let (mut bins, mut n) = ([[0.0f32; 4]; BINS], 0.0f32);
+    for [r, g, b, _] in px.as_chunks::<4>().0 {
+        let [_, c, h] = theme::to_oklch([*r, *g, *b].map(|v| v as f32 / 255.0));
+        let e = &mut bins[(((h + PI) / TAU * BINS as f32) as usize).min(BINS - 1)];
+        // 越鮮豔的越算數，幾乎是灰的不會把色相拉走
+        for (e, v) in e.iter_mut().zip([c * h.cos() * c, c * h.sin() * c, c * c, c]) {
+            *e += v;
+        }
+        n += 1.0;
+    }
+    // 整張平均多鮮豔：接近灰階的漸漸退成灰，不要硬上色
+    let vivid = (bins.iter().map(|b| b[3]).sum::<f32>() / n.max(1.0) / 0.03).min(1.0);
+    bins.sort_by(|a, b| b[3].total_cmp(&a[3]));
+    let main = bins[0][3];
+    let mut found: Vec<[f32; 2]> = Vec::new(); // 彩度、色相
+    for b in bins.iter().filter(|b| b[3] > main * 0.08 && b[3] > 0.0) {
+        let h = b[1].atan2(b[0]);
+        // 隔壁格常常是同一個顏色被切成兩半
+        if found.len() < 4 && found.iter().all(|f| ((h - f[1] + PI).rem_euclid(TAU) - PI).abs() > 0.35) {
+            // 占比小的淡一點，不要搶過主色
+            found.push([(b[2] / b[3] * 1.1).clamp(0.05, 0.12) * (b[3] / main).sqrt().max(0.4), h]);
+        }
+    }
+    if found.is_empty() {
+        return HUES_NONE;
+    }
+    let k = found.len();
+    for i in k..4 {
+        let [c, h] = found[i % k];
+        found.push([c, h + if i % 2 == 1 { 0.35 } else { -0.3 }]);
+    }
+    std::array::from_fn(|i| [found[i][0] * vivid * found[i][1].cos(), found[i][0] * vivid * found[i][1].sin()])
+}
+
+/// 流動背景的一團光
+#[derive(Clone, Copy, Debug)]
+struct Blob {
+    x: f32,
+    y: f32,
+    r: f32,
+    rgb: [f32; 3],
+}
+
+/// 流動背景這一刻的底色與光團。明暗是固定分配的，亮的暗的都有：照封面的明暗來的話，
+/// 大多數封面模糊之後只剩一種顏色，怎麼動都看不出來。最亮的也有上限，字才都讀得到
+fn flow_blobs(f: &Flow, dark: bool, fw: f32, fh: f32) -> ([f32; 3], [Blob; 6]) {
+    let rgb = |slot: usize, l: f32| {
+        let [a, b] = f.hues[slot];
+        let c = a.hypot(b);
+        // 淺色的彩度小一點；深色的暗團也不用那麼鮮豔
+        let c = if dark { c * (l / 0.36).min(1.0) } else { c * 0.6 };
+        theme::from_oklch(l, c, b.atan2(a)).map(|v| v.clamp(0.0, 1.0))
+    };
+    // (哪個顏色, 深色的明度, 淺色的明度, 中心, 擺幅, 一趟幾秒, 起點, 大小)。位置是畫面寬高的比例
+    type Spec = (usize, f32, f32, [f32; 2], [f32; 2], [f64; 2], f64, f32);
+    const SPECS: [Spec; 6] = [
+        (0, 0.43, 0.82, [0.30, 0.35], [0.30, 0.32], [17.0, 13.0], 0.0, 0.62),
+        (1, 0.12, 0.98, [0.62, 0.62], [0.32, 0.30], [21.0, 15.0], 1.3, 0.60),
+        (2, 0.40, 0.84, [0.45, 0.80], [0.36, 0.26], [19.0, 14.0], 2.6, 0.52),
+        (0, 0.11, 0.99, [0.22, 0.60], [0.24, 0.36], [16.0, 18.0], 4.0, 0.48),
+        (1, 0.42, 0.81, [0.60, 0.22], [0.34, 0.26], [15.0, 20.0], 5.1, 0.46),
+        (3, 0.36, 0.86, [0.40, 0.50], [0.38, 0.40], [23.0, 12.0], 3.3, 0.36),
+    ];
+    let s = (fw * fh).sqrt();
+    let wave = |period: f64, phase: f64| ((f.t / period + phase / 6.3).fract() * std::f64::consts::TAU).sin() as f32;
+    let blobs = SPECS.map(|(slot, ld, ll, at, amp, period, phase, r)| Blob {
+        x: (at[0] + amp[0] * wave(period[0], phase)) * fw,
+        y: (at[1] + amp[1] * wave(period[1], phase * 1.7 + 1.0)) * fh,
+        r: r * s,
+        rgb: rgb(slot, if dark { ld } else { ll }),
+    });
+    (rgb(0, if dark { 0.22 } else { 0.92 }), blobs)
+}
+
+/// 流動背景，蓋在原本的背景上。`a` 是濃度：換成 PV 的途中淡掉，露出 PV 要的那張
+fn flow_bg(quads: &mut QuadRenderer, f: &Flow, a: f32, fw: f32, fh: f32) {
+    let (base, blobs) = flow_blobs(f, theme::mode() == theme::Mode::Dark, fw, fh);
+    let with = |c: [f32; 3], a: f32| [c[0], c[1], c[2], a];
+    // 往外多蓋一點：矩形最外面那個像素是抗鋸齒的，剛好貼齊的話畫面邊上會有一條線
+    quads.push(Quad::new(-2.0, -2.0, fw + 4.0, fh + 4.0).color(with(base, a)));
+    for b in blobs {
+        quads.push(Quad::new(b.x - b.r, b.y - b.r, b.r * 2.0, b.r * 2.0).blob().color(with(b.rgb, 0.92 * a)));
+    }
 }
 
 /// 進出歌詞頁的轉場（Python 版 style.css 的 `#now.v-in` 與 `#now.v-out.shared`）。
@@ -124,6 +238,9 @@ const FROST_FADE: f32 = 260.0;
 pub struct LyricHits {
     pub lines: Vec<(usize, ui::Rect)>,
     pub plain_max: f32,
+    /// 左欄的歌手、專輯名寫在哪。瀏覽開著才有
+    pub artist: ui::Rect,
+    pub album: ui::Rect,
 }
 
 impl LyricHits {
@@ -229,46 +346,51 @@ pub fn current_line(ly: &Lyrics, pos_ms: i64) -> Option<usize> {
     if lo == 0 { None } else { Some(lo - 1) }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn render(
-    gpu: &Gpu,
-    target: &Offscreen,
-    quads: &mut QuadRenderer,
-    glass: &mut Glass,
-    text: &mut Text,
-    now: &Now<'_>,
-    bar_alpha: f32,
-    hover: Option<Hit>,
-) -> anyhow::Result<LyricHits> {
-    render_with(gpu, target, quads, glass, text, now, bar_alpha, hover, None)
-}
-
-/// 同 [`render`]，`pv` 有給就是文字 PV 模式
-#[allow(clippy::too_many_arguments)]
-/// 封面（唱片）這一幀畫在哪。PV 模式控制項收起來時，封面不跟著淡掉，縮成左上角一小格繼續轉；
-/// `pv_chrome` 是 PV 模式下左欄的 chrome（已乘過 mix），不是 PV 就給 `None`。
+/// 封面（唱片）這一幀畫在哪。左欄收起來時（PV 模式、或開了自動收起），封面不跟著淡掉，
+/// 縮成左上角一小格繼續轉；`left` 是左欄的 chrome（[`left_chrome`]），一直都在就給 `None`。
 /// 封面流 ⇄ 歌詞頁的替身也照這個飛，落點才接得上
-pub fn art_box(l: &ui::NowL, fh: f32, pv_chrome: Option<f32>) -> ui::Rect {
+pub fn art_box(l: &ui::NowL, fh: f32, left: Option<f32>) -> ui::Rect {
     let a = l.art;
-    let Some(c) = pv_chrome else { return a };
-    let g = c * c * (3.0 - 2.0 * c);
-    let small = (fh * 0.15).clamp(84.0, 150.0);
-    let m = 26.0;
+    let Some(c) = left else { return a };
+    let g = smooth(c);
+    let (m, small) = ui::art_corner(fh);
     let s = small + (a.w - small) * g;
     ui::Rect::new(m + (a.x - m) * g, m + (a.y - m) * g, s, s)
 }
 
-/// PV 模式下左欄的 chrome：換過來的途中，左欄從一般歌詞頁的樣子（一直都在）慢慢變成跟著 chrome
-pub fn pv_chrome(mix: f32, chrome: f32) -> f32 {
-    1.0 - mix.min(1.0) * (1.0 - chrome)
+/// 歌詞頁這一刻看得到的是哪張唱片、在哪：右邊那張大的，或左欄（左上角）那張。
+/// 封面流 ⇄ 歌詞頁的替身照這個飛。`big` 是大唱片那一格，沒有就給 `None`
+pub fn art_seen(l: &ui::NowL, fh: f32, big: Option<ui::Rect>, mix: f32, chrome: f32, fold: f32) -> ui::Rect {
+    match big {
+        Some(b) if big_alpha(fold, mix) > 0.5 => b,
+        Some(_) => art_box(l, fh, (mix > 0.0).then(|| left_chrome(mix, chrome, 0.0))),
+        None => art_box(l, fh, (mix > 0.0 || fold > 0.0).then(|| left_chrome(mix, chrome, fold))),
+    }
 }
 
-pub fn render_with(
-    gpu: &Gpu,
-    target: &Offscreen,
-    quads: &mut QuadRenderer,
-    glass: &mut Glass,
-    text: &mut Text,
+/// 大唱片出來多少：左欄先淡掉（`fold` 的前半），它才跟歌詞一起滑出來
+fn big_alpha(fold: f32, mix: f32) -> f32 {
+    fold_slide(fold) * (1.0 - mix)
+}
+
+/// 左欄收起來時歌詞滑了多遠（0..1）
+fn fold_slide(fold: f32) -> f32 {
+    smooth(((fold - 0.2) / 0.8).clamp(0.0, 1.0))
+}
+
+fn smooth(c: f32) -> f32 {
+    c * c * (3.0 - 2.0 * c)
+}
+
+/// 左欄的 chrome。`mix` 是換成 PV 的進度：換過來的途中，左欄從一般歌詞頁的樣子慢慢變成跟著 `chrome`；
+/// `fold` 是一般歌詞頁自己收起來多少（[`Now::fold`]）。兩個取收得多的那個，開關 PV 時已經收著的就不會彈出來
+pub fn left_chrome(mix: f32, chrome: f32, fold: f32) -> f32 {
+    1.0 - (mix.min(1.0) * (1.0 - chrome)).max(fold)
+}
+
+/// `pv` 有給就是文字 PV 模式
+pub fn render(
+    Canvas { gpu, target, quads, glass, text }: Canvas<'_>,
     now: &Now<'_>,
     bar_alpha: f32,
     hover: Option<Hit>,
@@ -293,21 +415,24 @@ pub fn render_with(
     quads.begin(gpu);
 
     // ---- 背景：封面鋪滿 → 模糊 ----
-    let bg_src = glass.backdrop_src(gpu, 1, w, h);
-    {
-        // 換歌時上一張墊底，新的那張淡進來
-        let k = match now.bg_prev {
-            Some((prev, w)) => {
+    // 換歌時上一張墊底，新的那張淡進來
+    let k = now.bg_prev.map_or(1.0, |(_, w)| 1.0 - w);
+    let refs: Vec<&Arc<wgpu::TextureView>> = now.bg_prev.map(|(p, _)| p).into_iter().chain([&now.art]).collect();
+    let key = crate::scene_flow::backdrop_key(w, h, k, true);
+    let bg = if let Some(v) = glass.backdrop_cached(1, key, &refs) {
+        Arc::new(v)
+    } else {
+        let bg_src = glass.backdrop_src(gpu, 1, w, h);
+        {
+            if let Some((prev, _)) = now.bg_prev {
                 quads.push_tex(Quad::new(0.0, 0.0, fw, fh).cover(1.0, 1.0), prev);
-                1.0 - w
             }
-            None => 1.0,
-        };
-        quads.push_tex(Quad::new(0.0, 0.0, fw, fh).cover(1.0, 1.0).color(theme::tex(k)), &now.art);
-        let mut pass = gfx::pass(&mut enc, &bg_src.view, "now-bg", Some(crate::scene_flow::empty_bg()));
-        quads.flush(gpu, &mut pass, w, h);
-    }
-    let bg = Arc::new(glass.blur_scene(gpu, &mut enc, &bg_src, theme::SIGMA_BACKDROP));
+            quads.push_tex(Quad::new(0.0, 0.0, fw, fh).cover(1.0, 1.0).color(theme::tex(k)), &now.art);
+            let mut pass = gfx::pass(&mut enc, &bg_src.view, "now-bg", Some(crate::scene_flow::empty_bg()));
+            quads.flush(gpu, &mut pass, w, h);
+        }
+        Arc::new(glass.backdrop_blur(gpu, &mut enc, 1, key, &refs, &bg_src))
+    };
 
     // 深色壓暗再蓋一層黑；淺色補飽和度再蓋一層白（`theme::Backdrop`）
     let bd = theme::backdrop();
@@ -315,16 +440,24 @@ pub fn render_with(
     let bgq = Quad::new(0.0, 0.0, fw, fh).textured().color([m, m, m, 1.0]);
     quads.push_tex(if bd.now_sat != 1.0 { bgq.saturate(bd.now_sat) } else { bgq }, &bg);
     quads.push(Quad::new(0.0, 0.0, fw, fh).color(bd.now_wash));
+    // PV 的明暗是照上面那張調的，整個換過去就不流動了
+    let flow = now.flow.filter(|_| mix < 1.0);
+    if let Some(f) = &flow {
+        flow_bg(quads, f, 1.0 - mix, fw, fh);
+    }
 
     // ---- 文字 PV：先畫好背景再疊演出層（壓暗也在演出層裡），左欄跟著 chrome 淡入淡出 ----
     let ly_a0 = now.fx.lyrics().0;
-    let mut chrome = 1.0;
+    let mut chrome = 1.0 - now.fold;
+    let mut pv_chrome = 1.0;
+    let mut frost_a = 0.0;
     if let Some(p) = pv.as_mut() {
         {
             let mut pass = gfx::pass(&mut enc, &target.view, "now-bg-pv", Some(wgpu::Color::BLACK));
             quads.flush(gpu, &mut pass, w, h);
         }
-        chrome = pv_chrome(mix, p.chrome);
+        chrome = left_chrome(mix, p.chrome, now.fold);
+        pv_chrome = p.chrome;
         p.pv.render(gpu, &mut enc, target, text, &crate::pv::Input {
             lyrics: p.lyrics,
             track: p.track,
@@ -356,11 +489,25 @@ pub fn render_with(
         }
         // 控制項出來的時候，左欄後面墊一片淺灰磨砂：把演出那一格模糊掉再蒙一層灰，
         // 右緣很寬地淡進演出裡，看不出一條邊。演出換成米白底的風格時左欄的字也還讀得到
-        let frost_a = chrome * mix;
+        frost_a = chrome * mix;
         if frost_a > 0.0 {
-            let frost = Arc::new(glass.blur_scene(gpu, &mut enc, target, FROST_SIGMA));
-            let pw = (l.lyrics_x + FROST_FADE * 0.35).min(fw);
-            let fade = FROST_FADE.min(pw);
+            // 手機：在剛畫完的演出上再做一次模糊，GPU 一幀要多 14 ms（實測，轉場時兩頁疊著畫就掉到 25 幀）。
+            // 控制項出來時演出的鏡頭本來就讓到右邊，左欄後面幾乎只有背景，直接拿背景那張模糊圖墊
+            let frost = if cfg!(target_os = "android") {
+                bg.clone()
+            } else {
+                Arc::new(glass.blur_scene(gpu, &mut enc, target, FROST_SIGMA))
+            };
+            let mut pw = (l.lyrics_x + FROST_FADE * 0.35).min(fw);
+            let mut fade = FROST_FADE.min(pw);
+            // 左欄（進度條右端的總長度）要整個落在不透明的那段：窄的版面（手機）左欄跟歌詞貼得近，
+            // 照上面算淡出會從左欄中間就開始，總長度落在變暗的地方看不到。淡出縮短、必要時往右延一點
+            let col_r = l.progress.x + l.progress.w;
+            if pw - fade < col_r {
+                fade = (pw - col_r).clamp(FROST_FADE * 0.55, FROST_FADE);
+                pw = (col_r + fade).min(fw);
+                fade = fade.min(pw);
+            }
             // 模糊那層先壓暗、灰那層蓋得厚：底下是黑底還是米白底，磨砂都落在差不多的灰，白字一直讀得到
             let mut q = Quad::new(0.0, 0.0, pw, fh).fade_right(fade).saturate(0.6).color([0.55, 0.55, 0.57, frost_a]);
             q.uv = [0.0, 0.0, pw / fw, 1.0];
@@ -372,23 +519,37 @@ pub fn render_with(
     let pv_debug = pv.as_ref().filter(|_| pv_debug()).map(|p| p.pulse);
 
     // ---- 左側：封面與曲目資訊 ----
-    let (ax, art_px) = (l.art.x, l.art.w);
-    let b = art_box(&l, fh, pv_on.then_some(chrome));
-    let (bx, by, bs) = (b.x, b.y, b.w);
-    match now.vinyl {
-        Some(v) => crate::vinyl::draw(quads, v, bx, by, bs, &now.art, now.fx.vinyl()),
+    let art_px = l.art.w;
+    let (left_a, left_dy) = now.fx.left();
+    // 自己收起來的時候（不是 PV）左欄先淡掉，歌詞才滑過來：同時動的話字會疊在還看得到的按鍵上
+    let hide = now.fold + ((now.fold / 0.5).min(1.0) - now.fold) * (1.0 - mix);
+    let left_a = left_a * chrome.min(1.0 - hide);
+    // 背景有顏色時左欄後面墊一層淡淡的暗，小字與按鍵才讀得清楚
+    if flow.is_some() && left_a > 0.0 && theme::mode() == theme::Mode::Dark {
+        quads.push(Quad::new(-2.0, -2.0, l.lyrics_x, fh + 4.0).fade_right(l.lyrics_x * 0.6).color(theme::scrim(0.3 * left_a * (1.0 - mix))));
+    }
+    let mut art = |b: ui::Rect, a: f32, big: bool| match now.vinyl {
+        _ if a <= 0.0 => {}
+        Some(v) => crate::vinyl::draw(quads, v, b.x, b.y, b.w, &now.art, crate::vinyl::Fx { alpha: a, big, ..now.fx.vinyl() }),
         None if now.fx.hide_art => {}
-        None => quads.push_tex(
-            Quad::new(bx, by, bs, bs)
-                .radius(theme::radius::CARD * (bs / art_px))
+        None => {
+            let q = Quad::new(b.x, b.y, b.w, b.w)
+                .radius(theme::radius::CARD * (b.w / art_px))
                 .cover(1.0, 1.0)
-                .shadow_of(&theme::SHADOW_ART, 1.0),
-            &now.art,
-        ),
+                .shadow_of(&theme::SHADOW_ART, a);
+            quads.push_tex(if a < 1.0 { q.color(theme::tex(a)) } else { q }, &now.art);
+        }
+    };
+    // 收起來時唱片放大到右邊：左欄那張跟著左欄淡掉，大的從右邊滑進來。直接飛過去會橫越歌詞
+    let big = now.big.then(|| ui::art_big(fw, fh, now.vinyl.is_some())).flatten();
+    if let Some(b) = big {
+        art(art_box(&l, fh, pv_on.then(|| left_chrome(mix, pv_chrome, 0.0))), 1.0 - (now.fold / 0.5).min(1.0) * (1.0 - mix), false);
+        let a = big_alpha(now.fold, mix);
+        art(ui::Rect::new(b.x + (1.0 - a) * 0.12 * fw, b.y, b.w, b.h), a, true);
+    } else {
+        art(art_box(&l, fh, (pv_on || now.fold > 0.0).then_some(chrome)), 1.0, false);
     }
 
-    let (left_a, left_dy) = now.fx.left();
-    let left_a = left_a * chrome;
     let (ly_a, ly_dy) = now.fx.lyrics();
     // 換成 PV 的途中，一般的歌詞比 PV 漫過來早一點淡掉、往上飄一點（淡到一點點就不給點了）
     let (ly_a, ly_dy) = if pv_on { (ly_a * (1.0 - mix * 1.4).max(0.0), ly_dy - 24.0 * mix) } else { (ly_a, ly_dy) };
@@ -397,6 +558,7 @@ pub fn render_with(
     // 進度條
     let pw = l.progress.w;
     let py = l.progress.y;
+    let ax = l.progress.x;
     let frac = if now.duration_ms > 0 {
         (now.position_ms as f32 / now.duration_ms as f32).clamp(0.0, 1.0)
     } else {
@@ -410,9 +572,10 @@ pub fn render_with(
     // 停在上面或拖著的時候給一顆 11px 的圓鈕（Python 版的 #np-knob）
     if matches!(hover, Some(Hit::Seek(_))) {
         let kx = ax + pw * frac;
+        let d = ui::seek_knob(11.0, now.seek_drag);
         quads.push(
-            Quad::new(kx - 5.5, py + 1.5 - 5.5, 11.0, 11.0)
-                .radius(5.5)
+            Quad::new(kx - d * 0.5, py + 1.5 - d * 0.5, d, d)
+                .radius(d * 0.5)
                 .color(theme::ink(1.0))
                 .shadow_of(&theme::SHADOW_KNOB, 1.0),
         );
@@ -426,17 +589,38 @@ pub fn render_with(
     // 曲名只給一行 —— 兩行會把下面整欄往下推，撞到進度條。放不下的在封面寬度裡來回捲動
     // 字級與顏色照 CSS：曲名 30px／700／--fg，演出者 17px #c2c3cc，專輯 13.5px --dim
     let roll = |text: &mut Text, s: &str, y: f32, (size, line, weight): (f32, f32, u16), color| {
-        crate::widgets::roll_line(text, now.roll, 1.0, s, (ax, y, art_px), (size, line, weight), color, None, None);
+        crate::widgets::roll_line(text, now.roll, 1.0, s, (l.text_x, y, l.text_w), (size, line, weight), color, None, None);
     };
     roll(text, now.title, l.title_y, (30.0, 37.5, 700), theme::fg());
-    roll(text, now.artist, l.artist_y, (17.0, 23.0, 400), theme::soft());
+    roll(text, now.artist, l.artist_y, (17.0, 23.0, 400), if hover == Some(Hit::NowArtist) { theme::fg() } else { theme::soft() });
+    // 深色主題的 --dim 經過字的 sRGB→線性轉換後比 PV 磨砂的灰還暗，變成暗字壓灰底看不到。
+    // 磨砂出來時專輯與時間改用淡一點的 soft（還是比演出者暗一階）
+    // 流動背景有顏色，一樣要亮一點
+    let lift = if flow.is_some() { frost_a.max(1.0 - mix) } else { frost_a };
+    let dim = if theme::mode() == theme::Mode::Dark && lift > 0.0 {
+        let (d, s) = (theme::dim(), theme::soft());
+        let to = [s[0], s[1], s[2], 0.8];
+        std::array::from_fn(|i| d[i] + (to[i] - d[i]) * lift)
+    } else {
+        theme::dim()
+    };
     // 專輯名。跟曲名重複的話就不畫 —— 單曲很常兩者一樣，寫兩次很蠢。
     if !now.album.is_empty() && now.album != now.title {
-        roll(text, now.album, l.album_y, (13.5, 18.0, 400), theme::dim());
+        roll(text, now.album, l.album_y, (13.5, 18.0, 400), if hover == Some(Hit::NowAlbum) { theme::fg() } else { dim });
     }
-    text.push(&fmt_ms(now.position_ms), ax, l.times_y, 11.5, 15.0, theme::dim(), 400, None, None);
+    if crate::hub::on() {
+        let mut at = |s: &str, y: f32, size: f32, line: f32| {
+            let w = text.measure(s, size, line, None).0.min(l.text_w);
+            if s.is_empty() { ui::Rect::default() } else { ui::Rect::new(l.text_x, y, w, line) }
+        };
+        hits.artist = at(now.artist, l.artist_y, 17.0, 23.0);
+        if now.album != now.title {
+            hits.album = at(now.album, l.album_y, 13.5, 18.0);
+        }
+    }
+    text.push(&fmt_ms(now.position_ms), ax, l.times_y, 11.5, 15.0, dim, 400, None, None);
     let (dw, _) = text.measure(&fmt_ms(now.duration_ms), 11.5, 15.0, None);
-    text.push(&fmt_ms(now.duration_ms), ax + pw - dw, l.times_y, 11.5, 15.0, theme::dim(), 400, None, None);
+    text.push(&fmt_ms(now.duration_ms), ax + pw - dw, l.times_y, 11.5, 15.0, dim, 400, None, None);
     // `VITRO_PV_DEBUG=1`：右下角寫出抓到的節拍，實測時判斷準不準
     if let Some(p) = pv_debug {
         text.set_fx(1.0, 0.0);
@@ -450,7 +634,19 @@ pub fn render_with(
     // ---- 右側：歌詞 ----
     text.set_fx(ly_a, ly_dy);
     quads.set_fx(ly_a, ly_dy);
-    let (lx, lw, mid_y) = (l.lyrics_x, l.lyrics_w, l.lyrics_mid);
+    let (lw, mid_y) = (l.lyrics_w, l.lyrics_mid);
+    // 左欄收起來：歌詞移到空出來的地方。左緣跟著唱片一起動；欄變寬之後折行會不一樣，
+    // 途中寬度不補間（每幀重排，字會一直跳行），而是兩種排法各畫一份交叉淡化
+    let em = ui::lyric_size(fw) * text.font_scale();
+    let (fold_x, fold_w) = match &big {
+        Some(b) => ui::lyrics_beside(&l, fw, em, b),
+        None => ui::lyrics_folded(&l, fw, fh, em),
+    };
+    let slide = fold_slide(now.fold);
+    // 流動背景時正在唱的那句放大多一點；欄寬先讓出來，放大之後才不會超出去
+    let grow = if flow.is_some() { 0.10 } else { 0.03 };
+    let (lw, fold_w) = if flow.is_some() { (lw * 1.03 / 1.10, fold_w * 1.03 / 1.10) } else { (lw, fold_w) };
+    let lx = l.lyrics_x + (fold_x - l.lyrics_x) * slide;
     match now.lyrics {
         // 文字 PV 已經畫過了，而且整個換過去了
         _ if pv_on && mix >= 1.0 => {}
@@ -464,7 +660,7 @@ pub fn render_with(
             // （CSS 的 transform .45s）。每句的高度看它折成幾行，所以位置是逐句累加的；
             // 大小與亮度看它離 `scroll` 多遠，換句時是漸變的（.35s 那組）
             const SPAN: i64 = 5;
-            let fs = (fw * 0.033).clamp(30.0, 52.0);
+            let fs = ui::lyric_size(fw);
             let flh = fs * 1.32;
             let pad = (fh * 0.011).clamp(10.0, 18.0);
             let scroll = now.lyric_scroll;
@@ -480,27 +676,48 @@ pub fn render_with(
                 }
                 ly.synced[i as usize].trans.as_deref().filter(|s| !s.trim().is_empty())
             };
+            // 這一幀要畫的排法：（欄寬, 濃度）。平常只有一種，左欄收起來的途中兩種都畫。
+            // 窄的先淡掉、寬的晚一點才出來：兩份疊著是糊的，左緣還沒移到位時寬的右端也會超出畫面
+            let (narrow, wide) = (1.0 - (slide / 0.5).min(1.0), ((slide - 0.4) / 0.5).clamp(0.0, 1.0));
+            let cols: &[(f32, f32)] = match slide {
+                s if s <= 0.0 => &[(lw, 1.0)],
+                s if s >= 1.0 => &[(fold_w, 1.0)],
+                _ => &[(lw, narrow), (fold_w, wide)],
+            };
             // 每句（含上下留白）的高度。空行照 CSS 的 `.lyric.blank` 只留一小段
-            // `orig_h` 只有原文那一段，畫翻譯時要知道從哪裡接下去
+            // `rows` 是每種排法的（整句, 只有原文那一段），畫翻譯時要知道從哪裡接下去；
+            // `one` 是兩種排法都不折行，畫一份就好
             let mut heights = Vec::with_capacity((hi - lo + 1) as usize);
-            let mut orig_h = Vec::with_capacity((hi - lo + 1) as usize);
+            let mut rows = Vec::with_capacity((hi - lo + 1) as usize);
+            let mut one = Vec::with_capacity((hi - lo + 1) as usize);
             for i in lo..=hi {
-                let (h, oh) = if i < 0 || i >= n {
-                    (flh + 2.0 * pad, 0.0)
+                let mut r = [(0.0f32, 0.0f32); 2];
+                let mut single = true;
+                if i < 0 || i >= n {
+                    r = [(flh, 0.0); 2];
                 } else if ly.synced[i as usize].text.is_empty() {
-                    (flh * 0.5, 0.0)
+                    r = [(flh * 0.5 - 2.0 * pad, 0.0); 2];
                 } else {
-                    // 要用畫的時候的字重（600）量：粗體比較寬，用 400 量會一行放得下、
-                    // 畫出來卻折成兩行，第二行就壓到下一句上（實際發生過）
-                    let oh = text.measure_weight(&ly.synced[i as usize].text, fs, flh, Some(lw), 600).1;
-                    let th = match trans_of(i) {
-                        Some(t) => tgap + text.measure_weight(t, tsize, tlh, Some(lw), 400).1,
-                        None => 0.0,
-                    };
-                    (oh + th + 2.0 * pad, oh)
-                };
-                heights.push(h);
-                orig_h.push(oh);
+                    for (r, &(cw, _)) in r.iter_mut().zip(cols) {
+                        // 要用畫的時候的字重（600）量：粗體比較寬，用 400 量會一行放得下、
+                        // 畫出來卻折成兩行，第二行就壓到下一句上（實際發生過）
+                        let oh = text.measure_weight(&ly.synced[i as usize].text, fs, flh, Some(cw), 600).1;
+                        let th = match trans_of(i) {
+                            Some(t) => {
+                                let th = text.measure_weight(t, tsize, tlh, Some(cw), 400).1;
+                                single &= th < tlh * text.font_scale() * 1.5;
+                                tgap + th
+                            }
+                            None => 0.0,
+                        };
+                        single &= oh < flh * text.font_scale() * 1.5;
+                        *r = (oh + th, oh);
+                    }
+                }
+                let h = if cols.len() == 1 { r[0].0 } else { r[0].0 + (r[1].0 - r[0].0) * slide };
+                heights.push(h + 2.0 * pad);
+                rows.push(r);
+                one.push(single);
             }
             let hgt = |i: i64| heights[(i - lo) as usize];
             // 每句中心相對於第 k0 句中心的位移
@@ -531,6 +748,10 @@ pub fn render_with(
                 let dist = (i as f32 - now.pick.focus).abs();
                 let e = (1.0 - dist).clamp(0.0, 1.0);
                 let mut alpha = if dist < 1.0 { 1.0 + (0.43 - 1.0) * dist } else { (0.52 - dist * 0.09).max(0.10) };
+                // 底下有顏色時同樣的濃度看起來更淡，其他句提亮一點
+                if flow.is_some() {
+                    alpha = alpha.powf(0.75);
+                }
                 // 自己捲的時候：中線附近的句子都提亮到看得清楚，上下邊緣照樣淡出
                 alpha = alpha.max((0.62 - dist_s * 0.08).max(0.14) * now.pick.browse);
                 let fade = |p: Option<(usize, f32)>| p.filter(|(j, _)| *j == i as usize).map_or(0.0, |(_, a)| a);
@@ -539,11 +760,11 @@ pub fn render_with(
                 // 點下去那一下：先縮一點再彈回來，底色亮一下再慢慢退掉
                 let flash = now.pick.flash.filter(|(j, _)| *j == i as usize).map(|(_, t)| t);
                 let press = flash.map_or(0.0, |t| (std::f32::consts::PI * (t / 0.28).min(1.0)).sin());
-                let k = (1.0 + 0.03 * e) * (1.0 - 0.025 * press);
+                let k = (1.0 + grow * e) * (1.0 - 0.025 * press);
                 let (size, lh) = (fs * k, flh * k);
                 // 放大時排版寬度跟著放大，折行位置才會跟原本一樣（CSS 的 scale 不會重排）
                 // （多給 1 px：字形寬度放大後的捨入，可能讓剛好貼齊的句子多折一行）
-                let mw = lw * k + 1.0;
+                let mw = (if slide > 0.5 { fold_w } else { lw }) * k + 1.0;
                 let th = (hgt(i) - 2.0 * pad) * k;
                 let ty = mid_y + at(i) - shift - th * 0.5;
 
@@ -576,62 +797,79 @@ pub fn render_with(
                     None
                 };
 
-                // 翻譯：原文下面接一行小字、亮度打六五折，不跟著逐字掃光
-                if let Some(t) = trans_of(i) {
-                    let ty2 = ty + (orig_h[(i - lo) as usize] + tgap) * k;
-                    text.push(t, lx, ty2, tsize * k, tlh * k, theme::ink(alpha * 0.65), 400, Some(mw), None);
-                }
-
-                if let Some(lit) = lit {
-                    // 暗的打底。從下面滑上來時 alpha 比 0.38 還低，取小的才不會亮一下
-                    let dim = alpha.min(0.38);
-                    text.push(&l.text, lx, ty, size, lh, theme::ink(dim), 600, Some(mw), None);
-                    // 亮的只露出已經唱過的那一段，每個排版行各切一次
-                    for (top, bottom, right) in text.lit_runs(&l.text, size, lh, Some(mw), 600, lit) {
-                        text.push(
-                            &l.text,
-                            lx,
-                            ty,
-                            size,
-                            lh,
-                            theme::ink(alpha),
-                            600,
-                            Some(mw),
-                            Some(glyphon::TextBounds {
-                                left: (lx - 4.0) as i32,
-                                top: (ty + top).floor() as i32,
-                                right: (lx + right).round() as i32,
-                                bottom: (ty + bottom).ceil() as i32,
-                            }),
-                        );
+                for (c, &(cw, ca)) in cols.iter().enumerate() {
+                    // 兩種排法都是一行的話長得一樣，畫寬的那份、不淡
+                    let single = one[(i - lo) as usize];
+                    if single && c + 1 < cols.len() {
+                        continue;
                     }
-                    continue;
-                }
+                    let ca = if single { 1.0 } else { ca };
+                    if ca <= 0.0 {
+                        continue;
+                    }
+                    let (full, orig) = rows[(i - lo) as usize][c];
+                    let mw = cw * k + 1.0;
+                    let ty = mid_y + at(i) - shift - full * k * 0.5;
 
-                text.push(
-                    &l.text,
-                    lx,
-                    ty,
-                    size,
-                    lh,
-                    theme::ink(alpha),
-                    600, // CSS 的 .lyric 每句都是 600；換字重會在換句時跳一下
-                    Some(mw),
-                    None,
-                );
+                    // 翻譯：原文下面接一行小字、亮度打六五折，不跟著逐字掃光
+                    if let Some(t) = trans_of(i) {
+                        let ty2 = ty + (orig + tgap) * k;
+                        text.push(t, lx, ty2, tsize * k, tlh * k, theme::ink(alpha * 0.65 * ca), 400, Some(mw), None);
+                    }
+
+                    if let Some(lit) = lit {
+                        // 暗的打底。從下面滑上來時 alpha 比 0.38 還低，取小的才不會亮一下
+                        let dim = alpha.min(if flow.is_some() { 0.46 } else { 0.38 });
+                        text.push(&l.text, lx, ty, size, lh, theme::ink(dim * ca), 600, Some(mw), None);
+                        // 亮的只露出已經唱過的那一段，每個排版行各切一次
+                        for (top, bottom, right) in text.lit_runs(&l.text, size, lh, Some(mw), 600, lit) {
+                            text.push(
+                                &l.text,
+                                lx,
+                                ty,
+                                size,
+                                lh,
+                                theme::ink(alpha * ca),
+                                600,
+                                Some(mw),
+                                Some(glyphon::TextBounds {
+                                    left: (lx - 4.0) as i32,
+                                    top: (ty + top).floor() as i32,
+                                    right: (lx + right).round() as i32,
+                                    bottom: (ty + bottom).ceil() as i32,
+                                }),
+                            );
+                        }
+                        continue;
+                    }
+
+                    text.push(
+                        &l.text,
+                        lx,
+                        ty,
+                        size,
+                        lh,
+                        theme::ink(alpha * ca),
+                        600, // CSS 的 .lyric 每句都是 600；換字重會在換句時跳一下
+                        Some(mw),
+                        None,
+                    );
+                }
             }
         }
         // 還在抓：留白，不要閃一下「不知道這首的歌詞」
         Some(ly) if ly.source == "loading" => {}
         Some(ly) if ly.source == "instrumental" => {
-            notice(text, &l, "這是演奏曲。", "沒有歌詞可以顯示。");
+            notice(text, &l, tr("這是演奏曲。"), tr("沒有歌詞可以顯示。"));
         }
         Some(ly) if ly.source == "error" => {
-            notice(text, &l, "歌詞連線失敗。", "檢查一下網路，或稍後再回到這首。");
+            notice(text, &l, tr("歌詞連線失敗。"), tr("檢查一下網路，或稍後再回到這首。"));
         }
         Some(ly) if !ly.plain.is_empty() => {
             // 沒有時間軸，只能用滾輪捲。底部留 10% 才不會最後一行貼著視窗邊
             let top = fh * 0.2;
+            // 大唱片在右邊時不能超過它
+            let lw = if big.is_some() && slide > 0.0 { lw.min(fold_w) } else { lw };
             let th = text.measure(&ly.plain, 19.0, 30.0, Some(lw)).1;
             hits.plain_max = (top + th - fh * 0.9).max(0.0);
             let y = top - now.pick.plain_y.min(hits.plain_max);
@@ -640,12 +878,12 @@ pub fn render_with(
         _ => {
             // 用語照 web 版。附一顆「前往 LRCLIB」—— 歌詞是社群投稿的，
             // 缺的話能補的只有使用者自己
-            notice(text, &l, "嗯，我們也不知道這首歌曲的歌詞。", "或許你可以考慮向 LRCLIB 提交？");
+            notice(text, &l, tr("嗯，我們也不知道這首歌曲的歌詞。"), tr("或許你可以考慮向 LRCLIB 提交？"));
             let r = l.lrclib;
             let hot = hover == Some(Hit::OpenLrclib);
             quads.push(Quad::new(r.x, r.y, r.w, r.h).radius(theme::radius::CONTROL)
                 .color(theme::ink(if hot { 0.14 } else { 0.07 })));
-            let label = "前往 LRCLIB";
+            let label = tr("前往 LRCLIB");
             let (bw, _) = text.measure_weight(label, 12.0, 15.0, None, 600);
             let c = if hot { theme::pick([0.93, 0.93, 0.95, 1.0], theme::fg()) } else { theme::pick([0.76, 0.77, 0.80, 1.0], theme::soft()) };
             text.push(label, r.cx() - bw * 0.5, r.cy() - 7.5, 12.0, 15.0, c, 600, None, None);
@@ -688,6 +926,18 @@ pub fn render_with(
     ] {
         let one = hit == Hit::Repeat && now.repeat == Repeat::Track;
         ui::svg_button(gpu, quads, text, &r, r.w, ic, on, dot, enabled, hover == Some(hit), one);
+    }
+    // Android 的第三排（電腦版這幾顆是零大小）
+    if l.back.w > 0.0 {
+        for (r, ic, hit, on) in [
+            (l.back, Svg::ChevronLeft, Hit::LyricsBack, false),
+            (l.trans, Svg::Translate, Hit::Translate, now.show_trans),
+            (l.off_minus, Svg::Minus, Hit::OffsetMinus, false),
+            (l.off_reset, Svg::Reset, Hit::OffsetReset, false),
+            (l.off_plus, Svg::Plus, Hit::OffsetPlus, false),
+        ] {
+            ui::svg_button(gpu, quads, text, &r, r.w, ic, on, on, true, hover == Some(hit), false);
+        }
     }
 
     // 播放鍵：54px 的 --fg 實心圓，圖示 24px 深色；滑鼠停著放大 1.06、變純白
@@ -752,6 +1002,11 @@ fn notice(text: &mut Text, l: &ui::NowL, title: &str, sub: &str) {
               theme::ink(0.5), 400, Some(l.lyrics_w), None);
 }
 
+/// 右欄有沒有歌詞可以看（有時間軸的、或純文字的）。沒有的話左欄是整頁唯一的內容，不收
+pub fn has_text(ly: Option<&Lyrics>) -> bool {
+    ly.is_some_and(|l| !l.synced.is_empty() || !l.plain.is_empty())
+}
+
 /// 右欄現在是不是「不知道這首的歌詞」（有「前往 LRCLIB」那顆鈕）。
 /// 命中測試要跟上面 `match` 的分支一致 —— 條件改了兩邊要一起改。
 pub fn shows_lrclib(ly: Option<&Lyrics>) -> bool {
@@ -767,8 +1022,60 @@ pub fn shows_lrclib(ly: Option<&Lyrics>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::ktv_progress;
+    use super::{art_seen, flow_blobs, hues, ktv_progress, Flow, HUES_NONE};
     use crate::lyrics::Word;
+
+    /// 上半 `a`、下半 `b` 的假封面
+    fn cover(a: [u8; 3], b: [u8; 3]) -> Vec<u8> {
+        (0..24 * 24).flat_map(|i| if i < 24 * 12 { [a[0], a[1], a[2], 255] } else { [b[0], b[1], b[2], 255] }).collect()
+    }
+
+    #[test]
+    fn 流動背景什麼封面都壓得住字而且看得出在動() {
+        let lum = |c: [f32; 3]| {
+            let l = c.map(|v| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) });
+            0.2126 * l[0] + 0.7152 * l[1] + 0.0722 * l[2]
+        };
+        for c in [[255, 255, 255], [255, 230, 0], [255, 90, 0], [0, 160, 255], [0, 255, 60], [128, 128, 128], [10, 10, 10]] {
+            let hues = hues(&cover(c, c));
+            for dark in [true, false] {
+                let at = |t: f64| flow_blobs(&Flow { t, hues }, dark, 1920.0, 1080.0);
+                let (base, blobs) = at(0.0);
+                let ls: Vec<f32> = blobs.iter().map(|b| lum(b.rgb)).chain([lum(base)]).collect();
+                let (lo, hi) = (ls.iter().copied().fold(1.0, f32::min), ls.iter().copied().fold(0.0, f32::max));
+                // 白字（黑字）對最不利的那團
+                let ratio = if dark { 1.05 / (hi + 0.05) } else { (lo + 0.05) / 0.05 };
+                assert!(ratio >= 7.0, "{c:?} 深色={dark} 對比只有 {ratio}");
+                assert!((hi + 0.05) / (lo + 0.05) > 1.5, "{c:?} 深色={dark} 亮團與暗團分不出來");
+                // 四秒內至少有一團走了畫面寬的一成以上
+                let far = at(4.0).1.iter().zip(&blobs).map(|(a, b)| (a.x - b.x).hypot(a.y - b.y)).fold(0.0, f32::max);
+                assert!(far > 192.0, "四秒只走了 {far}");
+            }
+        }
+    }
+
+    #[test]
+    fn 流動背景的顏色從封面來() {
+        assert!(hues(&cover([90, 90, 90], [200, 200, 200])).iter().all(|[a, b]| a.hypot(*b) < 0.01), "灰階不上色");
+        // 紅與藍各半：兩個都要取到，而且差很開
+        let h = hues(&cover([220, 30, 30], [30, 60, 220]));
+        let ang = |i: usize| h[i][1].atan2(h[i][0]);
+        let d = (ang(0) - ang(1) + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+        assert!(d.abs() > 1.0, "{h:?}");
+        assert_eq!(hues(&[]), HUES_NONE);
+    }
+
+    #[test]
+    fn 替身飛往看得到的那張唱片() {
+        let (fw, fh) = (1920.0, 1080.0);
+        let l = crate::ui::now(fw, fh);
+        let big = crate::ui::art_big(fw, fh, true);
+        assert_eq!(art_seen(&l, fh, big, 0.0, 1.0, 0.0), l.art); // 左欄還在
+        assert_eq!(art_seen(&l, fh, big, 0.0, 0.0, 1.0), big.unwrap()); // 收起來了
+        let corner = art_seen(&l, fh, None, 0.0, 0.0, 1.0);
+        assert!(corner.w < l.art.w); // 沒開放大：縮在左上角
+        assert_eq!(art_seen(&l, fh, big, 1.0, 0.0, 1.0), corner); // PV 演出時也是
+    }
 
     fn w(t: i64, d: i64, s: &str) -> Word {
         Word { t, d, text: s.into() }

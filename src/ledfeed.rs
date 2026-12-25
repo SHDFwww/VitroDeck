@@ -19,6 +19,7 @@
 //! 全域一份：poller（播放狀態）、音訊擷取（RMS）、這裡的收訊執行緒三邊都要碰，
 //! 用 `OnceLock` 比一路把 `Arc` 傳下去單純。
 
+use crate::sync::lock;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -65,14 +66,14 @@ pub fn start() -> Result<(), String> {
                 match recv.recv_from(&mut buf) {
                     Ok((n, addr)) if buf[..n].starts_with(b"SKY1") => {
                         let Some(led) = LED.get() else { continue };
-                        *led.sub.lock().unwrap() = Some((addr, Instant::now() + TTL));
+                        *lock(&led.sub) = Some((addr, Instant::now() + TTL));
                         let playing = led.playing.load(Ordering::Relaxed);
-                        let rms = if playing { *led.last_rms.lock().unwrap() } else { 0.0 };
+                        let rms = if playing { *lock(&led.last_rms) } else { 0.0 };
                         let _ = led.sock.send_to(&packet(playing, rms), addr);
                     }
                     Ok((n, addr)) if buf[..n].starts_with(b"SKYE") => {
                         if let Some(led) = LED.get() {
-                            *led.glow.lock().unwrap() = Some((addr, Instant::now() + TTL));
+                            *lock(&led.glow) = Some((addr, Instant::now() + TTL));
                         }
                     }
                     Ok(_) => {}
@@ -95,7 +96,7 @@ fn subscriber(led: &Led) -> Option<SocketAddr> {
 }
 
 fn alive(sub: &Mutex<Option<(SocketAddr, Instant)>>) -> Option<SocketAddr> {
-    sub.lock().unwrap().filter(|(_, until)| Instant::now() < *until).map(|(a, _)| a)
+    lock(sub).filter(|(_, until)| Instant::now() < *until).map(|(a, _)| a)
 }
 
 /// 燈條要不要追光。主程式靠這個決定要不要縮圖讀回
@@ -127,7 +128,7 @@ pub fn wanted() -> bool {
 /// 音訊擷取每收滿一塊就呼叫一次。
 pub fn send_rms(rms: f32) {
     let Some(led) = LED.get() else { return };
-    *led.last_rms.lock().unwrap() = rms;
+    *lock(&led.last_rms) = rms;
     if let Some(addr) = subscriber(led) {
         let _ = led.sock.send_to(&packet(led.playing.load(Ordering::Relaxed), rms), addr);
     }
@@ -140,7 +141,7 @@ pub fn set_playing(playing: bool) {
         return;
     }
     if !playing {
-        *led.last_rms.lock().unwrap() = 0.0;
+        *lock(&led.last_rms) = 0.0;
         // 主動告訴燈條停了，它不必等逾時才退回綻放
         if let Some(addr) = subscriber(led) {
             let _ = led.sock.send_to(&packet(false, 0.0), addr);

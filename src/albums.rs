@@ -4,7 +4,7 @@
 //! 實測 17/17 完全命中且唯一，加上 `(Deluxe)`、`- Remastered`、`（豪華版）`、
 //! `[Live]` 這類後綴也都還能對上。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -84,7 +84,27 @@ pub struct Matcher {
     /// 正在等待的搜尋：(key, 第一次看到的時間)。換歌後要停留夠久才真的去搜，
     /// 連續切歌時前一首的搜尋就不會發生。
     pending_since: Option<(String, std::time::Instant)>,
+    /// 已經送去搜尋、還沒回來的。resolve 每個 tick 都會被叫，不記著會重複送
+    asking: HashSet<String>,
     path: PathBuf,
+}
+
+/// 收藏與快取裡都沒有，要上網搜尋的專輯。搜尋在 `webjobs.rs` 那條執行緒上跑，
+/// 結果用 [`Matcher::found`] 交回來
+#[derive(Debug)]
+pub struct Search {
+    pub key: String,
+    pub album: String,
+    pub artist: String,
+}
+
+impl Search {
+    pub fn run(&self, sp: &Spotify) -> Result<Option<Resolved>, ApiError> {
+        Ok(search_album(sp, &self.album, &self.artist)?.map(|it| Resolved {
+            uri: it["uri"].as_str().unwrap_or("").to_string(),
+            art: it["images"][0]["url"].as_str().unwrap_or("").to_string(),
+        }))
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -108,7 +128,7 @@ impl Matcher {
     pub fn load(path: PathBuf) -> Self {
         let file: ResolvedFile = config::read_json(&path);
         let entries = if file.v == RESOLVE_CACHE_V { file.entries } else { HashMap::new() };
-        Self { index: HashMap::new(), resolved: entries, fail_until: HashMap::new(), pending_since: None, path }
+        Self { index: HashMap::new(), resolved: entries, fail_until: HashMap::new(), pending_since: None, asking: HashSet::new(), path }
     }
 
     pub fn rebuild_index(&mut self, albums: &[Album]) {
@@ -122,6 +142,7 @@ impl Matcher {
     pub fn forget_all(&mut self) {
         self.index.clear();
         self.resolved.clear();
+        self.asking.clear();
     }
 
     fn save(&self) {
@@ -133,7 +154,10 @@ impl Matcher {
     ///
     /// 順序刻意由便宜到貴：收藏比對（0 次請求）→ 磁碟快取（0 次）→ 搜尋（1 次）。
     /// 搜尋結果永久存檔，所以每張專輯一輩子最多花一次配額。
-    pub fn resolve(&mut self, sp: &mut Spotify, album_name: &str, artist: &str) -> Option<Match> {
+    ///
+    /// 要搜尋時這裡不等，先回 `None`，把要查的放進 `ask` 由呼叫端送出去。
+    /// `limited_until` 是限流到什麼時候。
+    pub fn resolve(&mut self, limited_until: f64, album_name: &str, artist: &str, ask: &mut Option<Search>) -> Option<Match> {
         if album_name.is_empty() {
             return None;
         }
@@ -170,7 +194,7 @@ impl Matcher {
 
         // 被限流時直接放棄，而且**不要**寫負向快取 —— 那次搜尋根本沒發生，
         // 記成「找不到」的話這張專輯即使等限流解除也永遠不會再查一次。
-        if config::now_secs() < sp.rate_limited_until() {
+        if config::now_secs() < limited_until {
             return None;
         }
 
@@ -192,33 +216,28 @@ impl Matcher {
             return None;
         }
 
-        match search_album(sp, album_name, artist) {
-            Ok(Some(it)) => {
-                let art = it["images"]
-                    .as_array()
-                    .and_then(|v| v.first())
-                    .and_then(|i| i["url"].as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let found =
-                    Resolved { uri: it["uri"].as_str().unwrap_or("").to_string(), art };
-                self.resolved.insert(ck, found.clone());
+        if self.asking.insert(ck.clone()) {
+            *ask = Some(Search { key: ck, album: album_name.to_string(), artist: artist.to_string() });
+        }
+        None
+    }
+
+    /// 搜尋回來了。`res` 是 `None` 代表沒去查（排隊時已經換到別張），什麼都不記
+    pub fn found(&mut self, key: String, res: Option<Result<Option<Resolved>, ApiError>>) {
+        self.asking.remove(&key);
+        match res {
+            // 真的查過而且沒有，也記下來省配額（空的 `Resolved`）
+            Some(Ok(r)) => {
+                self.resolved.insert(key, r.unwrap_or_default());
                 self.save();
-                Some(Match { uri: found.uri, art: found.art, in_library: false })
             }
-            Ok(None) => {
-                // 真的查過而且沒有，才記下來省配額。
-                self.resolved.insert(ck, Resolved::default());
-                self.save();
-                None
+            // 沒查成就不要記成「找不到」，只冷卻。限流另外有 `limited_until` 擋；
+            // 沒登入時請求根本沒發出去，馬上就會回來，不隔一下會跟 poller 互相叫醒個不停
+            Some(Err(e)) => {
+                let wait = if matches!(e, ApiError::RateLimited { .. } | ApiError::NotAuthed) { 5.0 } else { 120.0 };
+                self.fail_until.insert(key, config::now_secs() + wait);
             }
-            // 限流或未授權：沒查成就不要記。限流以外的錯誤要冷卻，不然下個 tick 又打一次。
-            Err(e) => {
-                if !matches!(e, ApiError::RateLimited { .. } | ApiError::NotAuthed) {
-                    self.fail_until.insert(ck, config::now_secs() + 120.0);
-                }
-                None
-            }
+            None => {}
         }
     }
 }
@@ -235,7 +254,7 @@ impl Matcher {
 ///
 /// 兩段都優先挑「專輯名完全相同」的結果，避免把『超級右腦』當成『右腦』；第二段只認同名的。
 fn search_album(
-    sp: &mut Spotify,
+    sp: &Spotify,
     album_name: &str,
     artist: &str,
 ) -> Result<Option<serde_json::Value>, ApiError> {
@@ -300,7 +319,7 @@ fn search_album(
 
 #[cfg(test)]
 mod tests {
-    use super::norm_name;
+    use super::{ApiError, Matcher, Resolved, norm_name};
 
     #[test]
     fn en_dash_suffix() {
@@ -309,5 +328,35 @@ mod tests {
         assert_eq!(norm_name("Pt. 1 – Intro"), "pt.1–intro");
         assert_eq!(norm_name("–"), "–");
         assert_eq!(norm_name("Album - Live"), "album");
+    }
+
+    #[test]
+    fn 搜尋只送一次_回來就用得到() {
+        let dir = std::env::temp_dir().join(format!("vitro-matcher-{}", std::process::id()));
+        let mut m = Matcher::load(dir.join("resolved_albums.json"));
+        // 停留夠久才搜：把第一次看到的時間往前撥
+        let go = |m: &mut Matcher, al: &str| {
+            let mut ask = None;
+            let r = m.resolve(0.0, al, "甲", &mut ask);
+            assert!(r.is_none() && ask.is_none(), "剛換歌不搜");
+            m.pending_since.as_mut().unwrap().1 -= super::SEARCH_SETTLE;
+            assert!(m.resolve(0.0, al, "甲", &mut ask).is_none());
+            ask
+        };
+        let q = go(&mut m, "A").expect("該送搜尋");
+        let mut again = None;
+        assert!(m.resolve(0.0, "A", "甲", &mut again).is_none() && again.is_none(), "還沒回來不重送");
+        m.found(q.key, Some(Ok(Some(Resolved { uri: "u".into(), art: "a".into() }))));
+        assert_eq!(m.resolve(0.0, "A", "甲", &mut again).unwrap().uri, "u");
+        // 沒登入：馬上失敗，要冷卻，不能立刻再送
+        let q = go(&mut m, "B").unwrap();
+        m.found(q.key, Some(Err(ApiError::NotAuthed)));
+        assert!(m.resolve(0.0, "B", "甲", &mut again).is_none() && again.is_none());
+        // 沒去查的不冷卻也不記
+        let q = go(&mut m, "C").unwrap();
+        m.found(q.key, None);
+        assert!(m.resolve(0.0, "C", "甲", &mut again).is_none() && again.is_some());
+        let _ = std::fs::remove_file(dir.join("resolved_albums.json"));
+        let _ = std::fs::remove_dir(dir);
     }
 }

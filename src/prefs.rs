@@ -10,6 +10,7 @@
 //! 座標全是邏輯像素；這個視窗有自己的縮放（可能跟主視窗在不同螢幕上），
 //! 畫的時候用 `gfx::scoped_scale` 換成自己的。
 
+use crate::i18n::{tk, tr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -88,10 +89,10 @@ impl Status {
     pub fn demo() -> Self {
         Self {
             screens: 3,
-            spotify_hint: "已登入".into(),
-            spotify_btn: Btn::new("登出", Kind::Normal),
+            spotify_hint: tr("已登入").into(),
+            spotify_btn: Btn::new(tr("登出"), Kind::Normal),
             update_hint: format!("VitroDeck {}", crate::config::VERSION),
-            update_btn: Btn::new("檢查更新", Kind::Normal),
+            update_btn: Btn::new(tr("檢查更新"), Kind::Normal),
             data_dir: r"C:\Users\使用者\AppData\Roaming\VitroDeck".into(),
             zoom_note: String::new(),
         }
@@ -110,7 +111,7 @@ impl Ctx<'_> {
             Item::SpotifyStatus => self.st.spotify_hint.clone(),
             Item::Version => self.st.update_hint.clone(),
             Item::DataDir => self.st.data_dir.clone(),
-            Item::About => "授權、致謝，以及中斷 Spotify 連結（I）".into(),
+            Item::About => tr("授權、致謝，以及中斷 Spotify 連結（I）").into(),
             Item::UiScale if !self.st.zoom_note.is_empty() => self.st.zoom_note.clone(),
             _ => it.hint().to_string(),
         }
@@ -141,6 +142,8 @@ pub enum Hit {
     VerifyNo,
     /// 某一列在主按鈕旁邊的第二顆按鈕（版本那列的「更新內容」）
     Aux(Item),
+    /// 側欄左下角的關閉鈕（只有蓋在主畫面上時才有）
+    Close,
 }
 
 /// 字型清單在挑哪一個字型
@@ -195,6 +198,8 @@ pub struct Ui {
     pub fonts_reveal: bool,
     /// 要下載 500 MB 的確認框開著（「比對歌詞內容」或「逐句歌詞補成逐字」）：第一次打開前先講清楚
     pub verify_ask: Option<Item>,
+    /// 蓋在主畫面上（Android）：沒有視窗的關閉鈕，側欄左下角自己畫一顆
+    pub embedded: bool,
 }
 
 impl Ui {
@@ -269,6 +274,13 @@ pub fn paint(p: &mut Paint, w: f32, h: f32, ui: &Ui, an: &mut Anims, ctx: &Ctx) 
         wd::side_item_tile(p, &r, icon, col, pg.label(), i == ui.page, st);
         lay.hits.push((Hit::Page(i), r));
     }
+    if ui.embedded && ui.verify_ask.is_none() {
+        let s = win::CLOSE;
+        let r = Rect::new(sx, side.y + side.h - win::SIDE_PAD - s, s, s);
+        let st = State { hot: ui.hot == Some(Hit::Close), down: ui.down == Some(Hit::Close) && ui.hot == Some(Hit::Close), ..Default::default() };
+        wd::icon_button(p, &r, Svg::Close, st);
+        lay.hits.push((Hit::Close, r));
+    }
 
     // ---- 內容（或字型清單）
     let top = -ui.scroll();
@@ -303,46 +315,46 @@ pub fn paint(p: &mut Paint, w: f32, h: f32, ui: &Ui, an: &mut Anims, ctx: &Ctx) 
 
 /// 確認框的三段。不斷行，最窄的視窗（640）放得下
 const VERIFY_TEXT: [(&str, [&str; 3]); 3] = [
-    ("好處", [
-        "聽寫歌聲的字跟歌詞比，抓到配錯就自動換下一個來源",
-        "約在第一句後 70 秒換好，不用等整首播完",
-        "35 首測試：對的歌沒有誤判，1122 組配錯沒有漏掉",
+    (tk("好處"), [
+        tk("聽寫歌聲的字跟歌詞比，抓到配錯就自動換下一個來源"),
+        tk("約在第一句後 70 秒換好，不用等整首播完"),
+        tk("35 首測試：對的歌沒有誤判，1122 組配錯沒有漏掉"),
     ]),
-    ("代價", [
-        "下載約 500 MB，放在資料夾的 models\\whisper",
-        "每份新歌詞聽寫一次：約 8 秒、4 條執行緒、800 MB 記憶體",
-        "需要 Visual C++ 執行階段，多數電腦已經有了",
+    (tk("代價"), [
+        tk("下載約 500 MB，放在資料夾的 models\\whisper"),
+        tk("每份新歌詞聽寫一次：約 8 秒、4 條執行緒、800 MB 記憶體"),
+        tk("需要 Visual C++ 執行階段，多數電腦已經有了"),
     ]),
-    ("限制", [
-        "只比開頭 60 秒，聽不出字的歌不會判定",
-        "測試以華語為主，日韓文還沒驗證",
-        "聲音只在這台電腦處理，不會上傳",
+    (tk("限制"), [
+        tk("只比開頭 60 秒，聽不出字的歌不會判定"),
+        tk("測試以華語為主，日韓文還沒驗證"),
+        tk("聲音只在這台電腦處理，不會上傳"),
     ]),
 ];
 
 /// 「逐句歌詞補成逐字」的確認框三段。數字見筆記.md「逐句補逐字的離線實驗」
 const FILL_TEXT: [(&str, [&str; 3]); 3] = [
-    ("好處", [
-        "只有逐句的歌，第一次播時錄 Spotify 的聲音，播完在背景聽出每個字的時間",
-        "下次播這首就有逐字，文字 PV 演得了；補不到的句子照舊逐句",
-        "離線 16 首：約 77% 的字誤差在 0.2 秒內，平均分配只有 40%",
+    (tk("好處"), [
+        tk("只有逐句的歌，第一次播時錄 Spotify 的聲音，播完在背景聽出每個字的時間"),
+        tk("下次播這首就有逐字，文字 PV 演得了；補不到的句子照舊逐句"),
+        tk("離線 16 首：約 77% 的字誤差在 0.2 秒內，平均分配只有 40%"),
     ]),
-    ("代價", [
-        "下載約 500 MB（與比對歌詞內容共用）放在 models\\whisper",
-        "每首歌只做一次：播完後約 1 分鐘、4 條執行緒、800 MB 記憶體",
-        "第一次播的那一首要整首錄音，沒播完或只聽一部分不會補",
+    (tk("代價"), [
+        tk("下載約 500 MB（與比對歌詞內容共用）放在 models\\whisper"),
+        tk("每首歌只做一次：播完後約 1 分鐘、4 條執行緒、800 MB 記憶體"),
+        tk("第一次播的那一首要整首錄音，沒播完或只聽一部分不會補"),
     ]),
-    ("限制", [
-        "每首差很多：好的 90% 的字在 0.2 秒內，差的只有 40%",
-        "測試以華語為主，日韓文還沒驗證",
-        "聲音只在這台電腦處理，不會上傳",
+    (tk("限制"), [
+        tk("每首差很多：好的 90% 的字在 0.2 秒內，差的只有 40%"),
+        tk("測試以華語為主，日韓文還沒驗證"),
+        tk("聲音只在這台電腦處理，不會上傳"),
     ]),
 ];
 
 /// 第一次打開「比對歌詞內容」或「逐句歌詞補成逐字」前的確認框。字一律畫在色塊上面，蓋不住底下的字，
 /// 所以開著時把底下的字清掉，只留變暗的色塊當背景
 fn verify_dialog(p: &mut Paint, w: f32, h: f32, ui: &Ui, lay: &mut Layout, item: Item) {
-    let (title, text) = if item == Item::LyricsWordFill { ("打開「逐句歌詞補成逐字」？", &FILL_TEXT) } else { ("打開「比對歌詞內容」？", &VERIFY_TEXT) };
+    let (title, text) = if item == Item::LyricsWordFill { (tr("打開「逐句歌詞補成逐字」？"), &FILL_TEXT) } else { (tr("打開「比對歌詞內容」？"), &VERIFY_TEXT) };
     const PAD: f32 = 22.0;
     const GAP: f32 = 10.0;
     p.text.begin();
@@ -364,19 +376,19 @@ fn verify_dialog(p: &mut Paint, w: f32, h: f32, ui: &Ui, lay: &mut Layout, item:
     );
     let x = card.x + PAD;
     let mut y = card.y + PAD;
-    p.text.push(title, x, y, ty::TITLE.size, ty::TITLE.line, theme::fg(), 600, None, None);
+    p.text.push(tr(title), x, y, ty::TITLE.size, ty::TITLE.line, theme::fg(), 600, None, None);
     y += ty::TITLE.line + GAP;
     for (head, rows) in text {
-        p.text.push(head, x, y, body.size, body.line, theme::ink(0.55), 600, None, None);
+        p.text.push(tr(head), x, y, body.size, body.line, theme::ink(0.55), 600, None, None);
         y += body.line;
         for row in rows {
-            p.text.push(&format!("·  {row}"), x, y, body.size, body.line, theme::ink(0.92), 400, None, None);
+            p.text.push(&format!("·  {}", tr(row)), x, y, body.size, body.line, theme::ink(0.92), 400, None, None);
             y += body.line;
         }
         y += GAP;
     }
 
-    let (yes, no) = ("下載並開啟", "取消");
+    let (yes, no) = (tr("下載並開啟"), tr("取消"));
     let (yw, nw) = (wd::button_width(p.text, yes), wd::button_width(p.text, no));
     let right = card.x + card.w - PAD;
     let y_rect = Rect::new(right - yw, y, yw, ctl::BTN_H);
@@ -415,7 +427,7 @@ fn page_rows(p: &mut Paint, w: f32, top: f32, ui: &Ui, an: &mut Anims, ctx: &Ctx
         if preview_here {
             let pr = Rect::new(gx, y, gw, preview_h(p.text));
             if !title.is_empty() {
-                wd::group_title(p, &pr, title);
+                wd::group_title(p, &pr, tr(title));
             }
             preview(p, &pr, None);
             y = pr.y + pr.h + win::PREVIEW_GAP;
@@ -433,7 +445,7 @@ fn page_rows(p: &mut Paint, w: f32, top: f32, ui: &Ui, an: &mut Anims, ctx: &Ctx
             .collect();
         let (g, rows) = wd::group_rows(gx, y, gw, &hs);
         if !title.is_empty() && !preview_here {
-            wd::group_title(p, &g, title);
+            wd::group_title(p, &g, tr(title));
         }
         wd::group(p, &g, &rows);
         for (i, ((it, r), hint)) in items.iter().zip(&rows).zip(&hints).enumerate() {
@@ -529,7 +541,7 @@ fn row_button(p: &mut Paint, it: Item, ctx: &Ctx) -> Btn {
     let cfg = ctx.cfg;
     match it {
         Item::FontCjk => Btn::new(&p.text.family_name(&cfg.font_cjk), Kind::Normal),
-        Item::FontLatin if cfg.font_latin.is_empty() => Btn::new(SAME_AS_CJK, Kind::Normal),
+        Item::FontLatin if cfg.font_latin.is_empty() => Btn::new(tr(SAME_AS_CJK), Kind::Normal),
         Item::FontLatin => Btn::new(&p.text.family_name(&cfg.font_latin), Kind::Normal),
         _ => ctx.button(it),
     }
@@ -561,19 +573,19 @@ const AUX_GAP: f32 = 8.0;
 
 /// 這一列在主按鈕旁邊有沒有第二顆按鈕。版本那列：這一版有更新內容才放「更新內容」
 fn aux_label(it: Item) -> Option<&'static str> {
-    (it == Item::Version && !crate::scene_notes::items().is_empty()).then_some("更新內容")
+    (it == Item::Version && !crate::scene_notes::items().is_empty()).then_some(tr("更新內容"))
 }
 
 /// 字型清單的一組：(標題, [(家族名, 顯示名稱)])
 type FontGroup<'a> = (&'a str, Vec<(String, String)>);
 
 /// 英文字型清單第一項，與英文字型沒指定時按鈕上寫的字
-const SAME_AS_CJK: &str = "跟中文字型一樣";
+const SAME_AS_CJK: &str = tk("跟中文字型一樣");
 
 /// 預覽框的三行字：標題級（粗）、內文級、說明級
 const PREVIEW: [(&str, theme::Type, u16, f32); 3] = [
-    ("一整面封面牆 VitroDeck", ty::TITLE, 600, 0.95),
-    ("一定要傳承我的意志 You have to carry on my legacy", ty::BODY_S, 400, 0.85),
+    (tk("一整面封面牆 VitroDeck"), ty::TITLE, 600, 0.95),
+    (tk("一定要傳承我的意志 You have to carry on my legacy"), ty::BODY_S, 400, 0.85),
     ("0123456789 ABCDEFG abcdefg，。「」() ?!", ty::CAPTION, 400, 0.55),
 ];
 
@@ -598,6 +610,7 @@ fn preview(p: &mut Paint, r: &Rect, fonts: Option<(&str, &str)>) {
     let x = r.x + win::PREVIEW_PAD;
     let mut y = r.y + win::PREVIEW_PAD;
     for (s, t, weight, a) in PREVIEW {
+        let s = tr(s);
         // `push` 把放大的行高往上挪了一半（中線留在原處），這裡要的是頂端對齊，先往下補回來
         let top = y + t.line * (k - 1.0) * 0.5;
         match fonts {
@@ -612,9 +625,9 @@ fn preview(p: &mut Paint, r: &Rect, fonts: Option<(&str, &str)>) {
 /// 每個名字用它自己的字型畫，選中的那個右邊打勾。滑鼠停在哪個字型，預覽框就先換成它
 #[allow(clippy::too_many_arguments)]
 fn font_list(p: &mut Paint, w: f32, h: f32, top: f32, ui: &Ui, cfg: &Config, slot: FontSlot, lay: &mut Layout) {
-    use crate::text::DEFAULT_FONT;
+    let default_font = crate::text::default_font();
     let (gx, gw) = column(w);
-    let cjk_now = if cfg.font_cjk.is_empty() { DEFAULT_FONT } else { cfg.font_cjk.as_str() };
+    let cjk_now = if cfg.font_cjk.is_empty() { default_font } else { cfg.font_cjk.as_str() };
     let fams = p.text.families().to_vec();
 
     // 清單的分組：(標題, [(家族名, 顯示名稱)])。英文字型的空字串是「跟中文字型一樣」
@@ -626,9 +639,9 @@ fn font_list(p: &mut Paint, w: f32, h: f32, top: f32, ui: &Ui, cfg: &Config, slo
         FontSlot::Latin => (
             cfg.font_latin.as_str(),
             vec![
-                ("", vec![(String::new(), SAME_AS_CJK.to_string())]),
-                ("英文字型", pick(|f| f.latin && !f.cjk)),
-                ("中文字型（也有英文字）", pick(|f| f.latin && f.cjk)),
+                ("", vec![(String::new(), tr(SAME_AS_CJK).to_string())]),
+                (tr("英文字型"), pick(|f| f.latin && !f.cjk)),
+                (tr("中文字型（也有英文字）"), pick(|f| f.latin && f.cjk)),
             ],
         ),
     };
@@ -657,7 +670,7 @@ fn font_list(p: &mut Paint, w: f32, h: f32, top: f32, ui: &Ui, cfg: &Config, slo
         let (g, rows) = wd::group_rows(gx, y, gw, &vec![wd::row_h(false); rows_of.len()]);
         // 分組標題沒有裁切框，捲到頂端那塊底下就不畫
         if !title.is_empty() && g.y - wd::group_title_h() >= clip_top {
-            wd::group_title(p, &g, title);
+            wd::group_title(p, &g, tr(title));
         }
         wd::group(p, &g, &rows);
         for ((key, name), r) in rows_of.iter().zip(&rows) {
@@ -687,13 +700,13 @@ fn font_list(p: &mut Paint, w: f32, h: f32, top: f32, ui: &Ui, cfg: &Config, slo
                 p.quads.svg(p.gpu, Svg::Check, ctl::CHECK, right - ctl::CHECK * 0.5, cy, theme::accent());
             }
             let is_default = match slot {
-                FontSlot::Cjk => key == DEFAULT_FONT,
+                FontSlot::Cjk => key == default_font,
                 FontSlot::Latin => key.is_empty(),
             };
             // 名字右邊留給「預設」與勾
             let mut name_right = right - ctl::CHECK - 12.0;
             if is_default {
-                let tag = "預設";
+                let tag = tr("預設");
                 let (tw, _) = p.text.measure(tag, ty::CAPTION.size, ty::CAPTION.line, None);
                 name_right -= tw + 12.0;
                 p.text.push(tag, right - ctl::CHECK - 12.0 - tw, text_top(cy, ty::CAPTION.line), ty::CAPTION.size,
@@ -746,11 +759,18 @@ fn edge_fade(p: &mut Paint, x0: f32, x1: f32, edge: f32, k: f32, top: bool) {
     );
 }
 
-pub struct Prefs {
-    pub window: Arc<Window>,
+/// 自己視窗的交換鏈（電腦版）
+struct Present {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     blit: Blit,
+}
+
+pub struct Prefs {
+    /// 電腦版是自己的視窗；Android 只有一個畫面，這裡是主視窗（[`Prefs::embedded`]）
+    pub window: Arc<Window>,
+    /// `None`：沒有自己的視窗，畫進 `target` 由主畫面整面疊上去（[`Prefs::overlay`]）
+    present: Option<Present>,
     target: Option<Offscreen>,
     ui: Ui,
     anims: Anims,
@@ -787,7 +807,7 @@ impl Prefs {
         // 介面放大時視窗也跟著放大，內容才不會擠在原本的大小裡
         let z = gfx::ui_zoom();
         let mut attrs = Window::default_attributes()
-            .with_title("VitroDeck 設定")
+            .with_title(tr("VitroDeck 設定"))
             .with_window_icon(icon)
             .with_inner_size(LogicalSize::new(win::W * z, win::H * z))
             .with_min_inner_size(LogicalSize::new(win::MIN_W * z, win::MIN_H * z))
@@ -817,11 +837,21 @@ impl Prefs {
         config.present_mode = wgpu::PresentMode::AutoNoVsync;
         surface.configure(&gpu.device, &config);
         let blit = Blit::new(gpu, config.format);
-        Ok(Self {
+        Ok(Self::with(window, Some(Present { surface, config, blit })))
+    }
+
+    /// Android：不開視窗，整面蓋在主畫面上。關閉靠返回鍵或右上角的關閉鈕
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn embedded(window: Arc<Window>) -> Self {
+        let mut p = Self::with(window, None);
+        p.ui.embedded = true;
+        p
+    }
+
+    fn with(window: Arc<Window>, present: Option<Present>) -> Self {
+        Self {
             window,
-            surface,
-            config,
-            blit,
+            present,
             target: None,
             ui: Ui::default(),
             anims: Anims::default(),
@@ -834,7 +864,36 @@ impl Prefs {
             focused: true,
             roll_from: Instant::now(),
             rolling: false,
-        })
+        }
+    }
+
+    /// 蓋在主畫面上的那張（Android）。電腦版有自己的視窗，回 `None`
+    pub fn overlay(&self) -> Option<&wgpu::TextureView> {
+        if self.present.is_some() {
+            return None;
+        }
+        self.target.as_ref().map(|t| &t.view)
+    }
+
+    /// Android 的返回：跟 Esc 一樣（先關確認框、字型清單，再關設定）
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn back(&mut self, cfg: &Config, screens: usize) -> Option<Action> {
+        self.dirty = true;
+        self.key(&Key::Named(NamedKey::Escape), cfg, screens)
+    }
+
+    /// 沒有自己的視窗、蓋在主畫面上（Android）
+    pub fn is_embedded(&self) -> bool {
+        self.present.is_none()
+    }
+
+    /// 這個位置（實體像素）按下去是不是要拖的東西（滑桿）。觸控要按下當下就開始拖，其他的放開才算點
+    pub fn wants_drag(&self, x: f64, y: f64) -> bool {
+        let k = self.scale();
+        matches!(
+            self.layout.hit(x as f32 / k, y as f32 / k),
+            Some(Hit::Ctrl(it)) if matches!(it.control(), Control::Slider { .. })
+        )
     }
 
     /// 第一幀一直送不出去的話，視窗就永遠是隱藏的（實機遇過，主視窗關掉才出現，
@@ -858,7 +917,9 @@ impl Prefs {
     }
 
     pub fn due(&self) -> bool {
-        Instant::now() >= self.next_due()
+        // 還沒畫過就是該畫。不能只靠下面的比較：next_due 在這時回的是「比左邊晚一點的現在」，
+        // 時鐘精細的系統（Android 是奈秒）永遠比不過
+        self.last_draw.is_none() || Instant::now() >= self.next_due()
     }
 
     pub fn next_due(&self) -> Instant {
@@ -918,6 +979,11 @@ impl Prefs {
     /// 這個視窗的縮放：系統縮放 × 介面倍率，放不下最小版面（螢幕太小撐不開視窗）時降低倍率
     fn scale(&self) -> f32 {
         let sz = self.window.inner_size();
+        // 手機整面：照介面大小走，放不下設定視窗的最小版面時才壓到剛好放得下
+        if self.present.is_none() && sz.width > 0 && sz.height > 0 {
+            let fit = (sz.width as f32 / win::MIN_W).min(sz.height as f32 / win::MIN_H);
+            return gfx::zoomed(self.window.scale_factor()).min(fit);
+        }
         gfx::zoomed_fit(self.window.scale_factor(), (sz.width, sz.height), (win::MIN_W, win::MIN_H))
     }
 
@@ -943,6 +1009,9 @@ impl Prefs {
 
     /// 介面倍率從 `old` 換成 `new`：視窗大小與最小大小跟著等比例縮放
     pub fn rezoom(&self, old: f32, new: f32) {
+        if self.present.is_none() {
+            return;
+        }
         let k = self.window.scale_factor();
         let r = (new / old.max(0.1)) as f64;
         let sz = self.window.inner_size().to_logical::<f64>(k);
@@ -1002,7 +1071,7 @@ impl Prefs {
                 self.ui.hot = hot;
                 let live = match hot {
                     Some(Hit::Ctrl(it)) => !it.disabled(cfg),
-                    Some(Hit::Page(_) | Hit::Back | Hit::FontRow(_) | Hit::VerifyYes | Hit::VerifyNo | Hit::Aux(_)) => true,
+                    Some(Hit::Page(_) | Hit::Back | Hit::FontRow(_) | Hit::VerifyYes | Hit::VerifyNo | Hit::Aux(_) | Hit::Close) => true,
                     None => false,
                 };
                 self.window.set_cursor(if live { CursorIcon::Pointer } else { CursorIcon::Default });
@@ -1018,7 +1087,7 @@ impl Prefs {
                 match self.layout.hit(x, y) {
                     Some(Hit::Page(i)) => self.set_page(i),
                     // 返回鈕與字型清單的列放開時才算
-                    Some(h @ (Hit::Back | Hit::FontRow(_) | Hit::VerifyYes | Hit::VerifyNo | Hit::Aux(_))) => {
+                    Some(h @ (Hit::Back | Hit::FontRow(_) | Hit::VerifyYes | Hit::VerifyNo | Hit::Aux(_) | Hit::Close)) => {
                         self.ui.down = Some(h)
                     }
                     Some(Hit::Ctrl(it)) if !it.disabled(cfg) => {
@@ -1060,6 +1129,7 @@ impl Prefs {
                     Some(Hit::Ctrl(Item::FontLatin)) => self.open_fonts(FontSlot::Latin),
                     Some(Hit::Ctrl(it)) => return Some(Action::Edit(it, Edit::Press)),
                     Some(Hit::Back) => self.close_fonts(),
+                    Some(Hit::Close) => return Some(Action::Close),
                     Some(Hit::Aux(_)) => return Some(Action::Notes),
                     Some(Hit::VerifyNo) => self.close_verify(),
                     Some(Hit::VerifyYes) => {
@@ -1094,6 +1164,9 @@ impl Prefs {
     /// 鍵盤：上下（或 Tab）移焦點、左右調值、Enter／空白鍵按下去、
     /// Ctrl+Tab 或 PageUp／PageDown 換頁、Esc 或 Ctrl+W 關掉
     fn key(&mut self, key: &Key, cfg: &Config, screens: usize) -> Option<Action> {
+        // Android 的返回鍵（手勢返回也是）跟 Esc 一樣：先關確認框、字型清單，再關設定
+        let esc = Key::Named(NamedKey::Escape);
+        let key = if *key == Key::Named(NamedKey::BrowserBack) { &esc } else { key };
         let ctrl = self.mods.control_key();
         let shift = self.mods.shift_key();
         let n = PAGES.len();
@@ -1238,12 +1311,17 @@ impl Prefs {
         }
         quads.upload(gpu, w, h);
 
-        if self.config.width != w || self.config.height != h {
-            self.config.width = w;
-            self.config.height = h;
-            self.surface.configure(&gpu.device, &self.config);
+        // Android：畫好就交出去，主畫面送出時疊上
+        let Some(out) = self.present.as_mut() else {
+            gpu.queue.submit([enc.finish()]);
+            return Ok(());
+        };
+        if out.config.width != w || out.config.height != h {
+            out.config.width = w;
+            out.config.height = h;
+            out.surface.configure(&gpu.device, &out.config);
         }
-        let frame = match self.surface.get_current_texture() {
+        let frame = match out.surface.get_current_texture() {
             Cst::Success(f) | Cst::Suboptimal(f) => f,
             st @ (Cst::Timeout | Cst::Occluded | Cst::Validation) => {
                 self.note_no_frame(match st {
@@ -1255,9 +1333,9 @@ impl Prefs {
                 return Ok(());
             }
             Cst::Outdated | Cst::Lost => {
-                self.note_no_frame("outdated/lost");
                 gpu.queue.submit([enc.finish()]);
-                self.surface.configure(&gpu.device, &self.config);
+                out.surface.configure(&gpu.device, &out.config);
+                self.note_no_frame("outdated/lost");
                 self.dirty = true;
                 return Ok(());
             }
@@ -1265,7 +1343,7 @@ impl Prefs {
         let view = frame.texture.create_view(&Default::default());
         {
             let mut pass = gfx::pass(&mut enc, &view, "prefs-blit", Some(wgpu::Color::BLACK));
-            self.blit.draw(gpu, &mut pass, &target.view);
+            out.blit.draw(gpu, &mut pass, &target.view);
         }
         gpu.queue.submit([enc.finish()]);
         gpu.queue.present(frame);

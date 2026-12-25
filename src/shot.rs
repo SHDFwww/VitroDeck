@@ -173,7 +173,9 @@ pub fn run(path: &Path, width: u32, height: u32, scene: &str) -> anyhow::Result<
         }
 
         // `setup[:打到一半的字]`：首次設定精靈。`VITRO_SETUP_ERR=1` 看格式錯誤的那行
-        if let Some(rest) = scene.strip_prefix("setup") {
+        // `solosetup0`～`solosetup3`：內建播放的精靈（沒開始／下載中／等配對／出錯）
+        let solo = scene.strip_prefix("solosetup");
+        if let Some(rest) = solo.or(scene.strip_prefix("setup")) {
             let mut covers = crate::cover::CoverRenderer::new(&gpu, OFFSCREEN_FORMAT);
             let albums = crate::scene_flow::fake_albums(&gpu, 12);
             crate::scene_flow::render(
@@ -186,9 +188,19 @@ pub fn run(path: &Path, width: u32, height: u32, scene: &str) -> anyhow::Result<
             if std::env::var_os("VITRO_SETUP_ERR").is_some() {
                 st.err = crate::scene_setup::validate(&st.input.text).err().unwrap_or_default();
             }
+            let mut v = crate::player::SoloView::default();
+            if solo.is_some() {
+                st = crate::scene_setup::Setup { solo: true, ..Default::default() };
+                match rest {
+                    "1" => (v.loading, st.input.text) = (Some(42), "x".repeat(60)),
+                    "2" => (v.exe, v.key, v.stage) = (true, true, crate::player::SoloStage::Waiting),
+                    "3" => v.err = crate::i18n::trf("下載失敗：{0}", &[&crate::i18n::tr("下載的檔案不是 Spotify 簽署的")]),
+                    _ => {}
+                }
+            }
             let cfg = crate::config::Config::default();
             crate::scene_setup::render(
-                &gpu, &target, &mut quads, &mut glass, &mut text, &st, &cfg.redirect_uri(), true,
+                &gpu, &target, &mut quads, &mut glass, &mut text, &st, &v, &cfg.redirect_uri(), true,
                 fake_hover(),
             )?;
             target.save_png(&gpu, path)?;
@@ -210,6 +222,22 @@ pub fn run(path: &Path, width: u32, height: u32, scene: &str) -> anyhow::Result<
             )?;
             target.save_png(&gpu, path)?;
             println!("寫出 {} 場景=關於", path.display());
+            return Ok(());
+        }
+
+        // `licenses[:捲到第幾像素]`：App 內的授權全文（只有手機版會開，畫法相同）
+        if let Some(rest) = scene.strip_prefix("licenses") {
+            let mut covers = crate::cover::CoverRenderer::new(&gpu, OFFSCREEN_FORMAT);
+            let albums = crate::scene_flow::fake_albums(&gpu, 12);
+            crate::scene_flow::render(
+                &gpu, &target, &mut quads, &mut covers, &mut glass, &mut text, &albums, 4.0, &bar_under(&albums, crate::scene_licenses::layout(lw, lh).panel, lw, lh), 1.0, &veil,
+                None,
+            )?;
+            let mut st = crate::scene_licenses::View::default();
+            st.scroll = rest.trim_start_matches(':').parse().unwrap_or(0.0);
+            crate::scene_licenses::render(&gpu, &target, &mut quads, &mut glass, &mut text, &mut st, fake_hover())?;
+            target.save_png(&gpu, path)?;
+            println!("寫出 {} 場景=授權全文", path.display());
             return Ok(());
         }
 
@@ -357,16 +385,25 @@ pub fn run(path: &Path, width: u32, height: u32, scene: &str) -> anyhow::Result<
                 },
                 None => albums[0].art.clone(),
             };
+            // `VITRO_FLOW=<秒>`：流動背景流到幾秒的樣子；`VITRO_DISC=1`：收起來時放大唱片（配 `VITRO_FOLD`）
+            let flow = std::env::var("VITRO_FLOW").ok().and_then(|v| v.parse().ok()).map(|t| crate::scene_now::Flow {
+                t,
+                hues: std::env::var("VITRO_ART").ok().and_then(|p| std::fs::read(p).ok())
+                    .and_then(|b| crate::mini::small_pixels(&b))
+                    .map_or(crate::scene_now::HUES_NONE, |px| crate::scene_now::hues(&px)),
+            });
             // `VITRO_LYRICS=none|error|instrumental`：看右欄那三種說明
             let ly = match std::env::var("VITRO_LYRICS").ok() {
                 Some(src) => crate::lyrics::Lyrics { source: src, ..Default::default() },
                 None => demo_lyrics(),
             };
-            // 唱片：照真的播放推進到定位。VITRO_VINYL=0 是方形封面，VITRO_LIFT=1 拍磁頭抬起
+            // 唱片：照真的播放推進到定位。VITRO_VINYL=0 是方形封面，VITRO_LIFT=1 拍磁頭抬起，
+            // VITRO_FRAC=<0..1> 唱針走到幾成（進度條與歌詞不跟著變）
             let mut vinyl = crate::vinyl::Vinyl::default();
             let lift = std::env::var("VITRO_LIFT").is_ok_and(|v| v == "1");
+            let frac = std::env::var("VITRO_FRAC").ok().and_then(|v| v.parse().ok()).unwrap_or(demo_pos_ms() as f32 / demo_dur_ms() as f32);
             for i in 0..900 {
-                vinyl.step(1.0 / 60.0, true, !(lift && i > 880), demo_pos_ms() as f32 / demo_dur_ms() as f32, 3.0);
+                vinyl.step(1.0 / 60.0, true, !(lift && i > 880), frac, 3.0);
             }
             if lift {
                 vinyl.lift = 1.0;
@@ -397,6 +434,7 @@ pub fn run(path: &Path, width: u32, height: u32, scene: &str) -> anyhow::Result<
                 show_trans: std::env::var("VITRO_TRANS").is_ok(),
                 tools: crate::ui::Tools { liked: Some(false), volume: Some(62), vol_locked: false },
                 vol_drag: false,
+                seek_drag: false,
                 vinyl: vinyl_on.then_some(&vinyl),
                 bg_prev: None,
                 lyric_scroll: scroll,
@@ -412,11 +450,19 @@ pub fn run(path: &Path, width: u32, height: u32, scene: &str) -> anyhow::Result<
                 },
                 roll: std::env::var("VITRO_MARQUEE_T").ok().and_then(|v| v.parse().ok()),
                 fx: Default::default(),
+                // `VITRO_FOLD=<0..1>`：左欄收起來多少（設定「自動收起左側面板」）
+                fold: std::env::var("VITRO_FOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
+                big: std::env::var("VITRO_DISC").is_ok_and(|v| v == "1"),
+                flow,
             };
             let c = std::time::Instant::now();
-            crate::scene_now::render(
-                &gpu, &target, &mut quads, &mut glass, &mut text, &now, fake_chrome(), fake_hover(),
-            )?;
+            let mut draw = || {
+                let cv = crate::canvas::Canvas {
+                    gpu: &gpu, target: &target, quads: &mut quads, glass: &mut glass, text: &mut text,
+                };
+                crate::scene_now::render(cv, &now, fake_chrome(), fake_hover(), None)
+            };
+            draw()?;
             let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
             if std::env::var("VITRO_BENCH").is_ok() {
                 println!("第一幀（快取全空）{:.2} ms", c.elapsed().as_secs_f64() * 1e3);
@@ -427,9 +473,7 @@ pub fn run(path: &Path, width: u32, height: u32, scene: &str) -> anyhow::Result<
                 let t0 = std::time::Instant::now();
                 for _ in 0..n {
                     let c = std::time::Instant::now();
-                    crate::scene_now::render(
-                        &gpu, &target, &mut quads, &mut glass, &mut text, &now, fake_chrome(), fake_hover(),
-                    )?;
+                    draw()?;
                     cpu += c.elapsed().as_secs_f64();
                     let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
                 }
@@ -470,6 +514,59 @@ pub fn run(path: &Path, width: u32, height: u32, scene: &str) -> anyhow::Result<
             )?;
             target.save_png(&gpu, path)?;
             println!("寫出 {} 場景=搜尋「{q}」→ {} 張", path.display(), albums.len());
+            return Ok(());
+        }
+
+        // `hub[:哪一頁]`：封面流＋瀏覽面板，假資料（頁名見 `scene_hub::demo`）。
+        // `VITRO_HOVER=hub-row` 看指著第 2 列的樣子
+        if let Some(rest) = scene.strip_prefix("hub") {
+            crate::hub::set_on(true);
+            let mut covers = crate::cover::CoverRenderer::new(&gpu, OFFSCREEN_FORMAT);
+            let albums = crate::scene_flow::fake_albums(&gpu, 12);
+            let mut art = crate::art::ArtCache::new(&gpu, std::env::temp_dir().join("vitro_shot_art"));
+            let urls: Vec<String> = (0..12u8).map(|i| format!("demo:{i}")).collect();
+            for (i, u) in urls.iter().enumerate() {
+                let c = [40 + i as u8 * 17, 200 - i as u8 * 13, 90 + (i * 53 % 160) as u8];
+                let img = image::RgbImage::from_fn(64, 64, |x, y| image::Rgb(if (x / 16 + y / 16) % 2 == 0 { c } else { c.map(|v| v / 2) }));
+                let mut png = std::io::Cursor::new(Vec::new());
+                img.write_to(&mut png, image::ImageFormat::Png)?;
+                art.put_bytes(&gpu, u, png.get_ref());
+            }
+            let mut hub = crate::scene_hub::demo(rest.trim_start_matches(':'), &urls);
+            let mut fit = Default::default();
+            // `VITRO_TRANS=0.5`：兩塊都進場到一半的樣子
+            let show = std::env::var("VITRO_TRANS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+            let side = if hub.side { show } else { 0.0 };
+            // 畫兩次：緩衝不夠大的那幀會少東西，第二次才放得下（實機是下一幀補上）
+            for _ in 0..2 {
+                crate::scene_flow::render(
+                    &gpu, &target, &mut quads, &mut covers, &mut glass, &mut text, &albums, 4.0,
+                    &crate::scene_flow::NowBar::demo(&albums, true), 1.0, &veil, fake_hover(),
+                )?;
+                let cv = crate::canvas::Canvas { gpu: &gpu, target: &target, quads: &mut quads, glass: &mut glass, text: &mut text };
+                let hover = match fake_hover() {
+                    Some(crate::ui::Hit::Hub(h)) => Some(h),
+                    _ => None,
+                };
+                if hub.side {
+                    let hover = match fake_hover() {
+                        Some(crate::ui::Hit::Side(h)) => Some(h),
+                        _ => None,
+                    };
+                    crate::scene_hub::render_side(cv, &mut hub, crate::scene_hub::View {
+                        art: &mut art, fit: &mut fit, hover, playing: "spotify:track:1", caret_on: false, show: side, side, bar: true,
+                    })?;
+                }
+                if !hub.open {
+                    continue;
+                }
+                let cv = crate::canvas::Canvas { gpu: &gpu, target: &target, quads: &mut quads, glass: &mut glass, text: &mut text };
+                crate::scene_hub::render(cv, &mut hub, crate::scene_hub::View {
+                    art: &mut art, fit: &mut fit, hover, playing: "spotify:track:1", caret_on: true, show, side, bar: true,
+                })?;
+            }
+            target.save_png(&gpu, path)?;
+            println!("寫出 {} 場景=瀏覽", path.display());
             return Ok(());
         }
 
@@ -583,12 +680,12 @@ pub fn run(path: &Path, width: u32, height: u32, scene: &str) -> anyhow::Result<
             // 造一組看得出形狀的假頻譜：低頻高、高頻低，加上幾個峰。
             let spec: crate::audio::Shared = Default::default();
             if let Ok(mut s) = spec.lock() {
-                for i in 0..crate::audio::BINS {
+                for (i, bin) in s.bins.iter_mut().enumerate() {
                     let t = i as f32 / crate::audio::BINS as f32;
                     let base = (1.0 - t).powf(1.6) * 0.8;
                     let peak = (-((t - 0.34) * 18.0).powi(2)).exp() * 0.5
                         + (-((t - 0.62) * 26.0).powi(2)).exp() * 0.35;
-                    s.bins[i] = (base + peak).clamp(0.02, 1.0);
+                    *bin = (base + peak).clamp(0.02, 1.0);
                 }
                 s.bass = 0.72;
                 s.alive = true;
@@ -1340,6 +1437,11 @@ fn fake_hover() -> Option<crate::ui::Hit> {
         "mute" => Some(Hit::Mute),
         "volume" => Some(Hit::Volume(0.5)),
         "back" => Some(Hit::DrillBack),
+        "hub-row" => Some(Hit::Hub(crate::hub::H::Row(2))),
+        "hub-artist" => Some(Hit::Hub(crate::hub::H::Artist(2))),
+        "hub-clear" => Some(Hit::Hub(crate::hub::H::Clear)),
+        "side-row" => Some(Hit::Side(crate::hub::H::Row(5))),
+        "queue" => Some(Hit::Queue),
         "about-licenses" => Some(Hit::AboutLicenses),
         "about-disconnect" => Some(Hit::AboutDisconnect),
         _ => None,

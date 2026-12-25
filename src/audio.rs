@@ -10,12 +10,15 @@
 //! **只在有人要的時候擷取**（Python 版的省電條件）：畫面在視覺效果頁，
 //! 或燈條訂閱中而且本機正在播。平常在封面流與歌詞頁完全不碰音訊裝置。
 
+#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use realfft::RealFftPlanner;
+#[cfg(windows)]
 use wasapi::{Direction, SampleType, StreamMode, WaveFormat};
 
 pub const SAMPLE_RATE: usize = 48_000;
@@ -118,6 +121,13 @@ fn wide() -> bool {
 /// 多久檢查一次 Windows 的預設輸出裝置換了沒
 const DEVICE_CHECK: Duration = Duration::from_secs(2);
 
+/// Android 第一版不擷取：頻譜一直是「沒聲音」，用到它的 PV 照沒聲音時的樣子跑
+#[cfg(not(windows))]
+pub fn start() -> Shared {
+    Arc::new(Mutex::new(Spectrum::default()))
+}
+
+#[cfg(windows)]
 pub fn start() -> Shared {
     let shared: Shared = Arc::new(Mutex::new(Spectrum::default()));
     let out = shared.clone();
@@ -145,6 +155,7 @@ pub fn start() -> Shared {
     shared
 }
 
+#[cfg(windows)]
 fn capture_once(out: &Shared) -> anyhow::Result<()> {
     let enumerator = wasapi::DeviceEnumerator::new()?;
     let device = enumerator.get_default_device(&Direction::Render)?;

@@ -27,6 +27,12 @@ const R_OUTER: f32 = 0.95 * R; // 第一條溝
 const R_INNER: f32 = 0.66 * R; // 最後一條溝，標籤（62%）外緣再往外一點
 const REST: f32 = -2.0; // 休息位：唱針在唱片右側外面
 
+// 大唱片（`Fx::big`）只露左半邊，右上角的支點在畫面外：換一支左右相反的，支點在唱片左上角的空位，
+// 唱針落在左邊。縮小一點，不然臂管太粗、支點會碰到歌詞
+const BIG_PX: f32 = CX - 34.7;
+const BIG_PY: f32 = CY - 36.4;
+const BIG_SCALE: f32 = 0.7;
+
 const ARM_SPEED: f32 = 45.0; // 磁頭最大角速度，°/s
 const LIFT_EPS: f32 = 0.5; // 離目標超過這麼多度就算在移動，要抬起
 const SPIN_UP_S: f32 = 0.6; // 起轉約這麼久到速
@@ -46,6 +52,21 @@ pub fn arm_for(r: f32) -> f32 {
     let phi = c.clamp(-1.0, 1.0).acos().to_degrees();
     let base = (CY - PY).atan2(CX - PX).to_degrees(); // 支點指向軸心的方向
     base - phi - 90.0 // 圖上的磁頭朝 90°（正下方）
+}
+
+/// 磁頭在 `rot` 度時唱針離軸心多遠（[`arm_for`] 反過來）
+fn radius_at(rot: f32) -> f32 {
+    let d = dist();
+    let phi = (CY - PY).atan2(CX - PX) - (rot + 90.0).to_radians();
+    (2.0 * d * d * (1.0 - phi.cos())).max(0.0).sqrt()
+}
+
+/// 大唱片那支唱臂要轉幾度，唱針才落在半徑 `r`
+fn big_arm_for(r: f32) -> f32 {
+    let (dx, dy) = (CX - BIG_PX, CY - BIG_PY);
+    let (d, l) = (dx.hypot(dy), dist() * BIG_SCALE);
+    let c = (d * d + l * l - r * r) / (2.0 * d * l);
+    dy.atan2(dx).to_degrees() + c.clamp(-1.0, 1.0).acos().to_degrees() - 90.0
 }
 
 pub struct Vinyl {
@@ -128,16 +149,20 @@ struct Frame {
     scale: f32,
     /// 整組平移（影子用），像素
     off: [f32; 2],
+    /// 支點在那格的哪裡（百分比）
+    pivot: [f32; 2],
+    /// 左右相反（−1）還是原樣（1）
+    flip: f32,
 }
 
 impl Frame {
     fn map(&self, p: [f32; 2]) -> [f32; 2] {
         let (s, c) = self.rot.to_radians().sin_cos();
-        let (dx, dy) = ((p[0] - PX) * self.scale, (p[1] - PY) * self.scale);
+        let (dx, dy) = ((p[0] - PX) * self.scale * self.flip, (p[1] - PY) * self.scale);
         let (rx, ry) = (dx * c - dy * s, dx * s + dy * c);
         [
-            self.x + (PX + rx) * self.u + self.off[0],
-            self.y + (PY + ry) * self.u + self.off[1],
+            self.x + (self.pivot[0] + rx) * self.u + self.off[0],
+            self.y + (self.pivot[1] + ry) * self.u + self.off[1],
         ]
     }
 
@@ -145,7 +170,7 @@ impl Frame {
     fn rect(&self, c: [f32; 2], w: f32, h: f32, own: f32) -> Quad {
         let p = self.map(c);
         let (w, h) = (w * self.u * self.scale, h * self.u * self.scale);
-        Quad::new(p[0] - w * 0.5, p[1] - h * 0.5, w, h).rotate((own + self.rot).to_radians())
+        Quad::new(p[0] - w * 0.5, p[1] - h * 0.5, w, h).rotate((own * self.flip + self.rot).to_radians())
     }
 
     /// 從 `a` 到 `b`、寬 `w` 的圓頭線段 —— SVG 的 `stroke-linecap: round`。
@@ -172,7 +197,7 @@ fn rot_about(p: [f32; 2], o: [f32; 2], deg: f32) -> [f32; 2] {
 /// 磁頭（`index.html` 的 `#arm-shape`）。`shadow` 的話整組畫成黑色剪影。
 fn arm(quads: &mut QuadRenderer, f: &Frame, shadow: Option<f32>) {
     // 影子：本體透明、只留模糊的剪影。疊在一起的地方會深一點，看不出來
-    let blur = 3.0 * f.u / 4.0;
+    let blur = 3.0 * f.u / 4.0 * if f.flip < 0.0 { BIG_SCALE } else { 1.0 };
     let paint = |q: Quad, fill: [f32; 4], stroke: Option<(f32, [f32; 4])>| -> Quad {
         match shadow {
             Some(a) => q.color([0.0; 4]).shadow(0.0, 0.0, blur, 0.0, [0.0, 0.0, 0.0, a]),
@@ -229,11 +254,15 @@ pub struct Fx {
     pub arm_alpha: f32,
     /// 標籤（中央那張封面）。轉場的替身還在飛的時候不畫，落地才接手
     pub label: bool,
+    /// 整張（含標籤與磁頭）的濃度
+    pub alpha: f32,
+    /// 只露左半邊的大唱片（`ui::art_big`）：磁頭換成左邊那支
+    pub big: bool,
 }
 
 impl Default for Fx {
     fn default() -> Self {
-        Self { disc_scale: 1.0, disc_alpha: 1.0, arm_alpha: 1.0, label: true }
+        Self { disc_scale: 1.0, disc_alpha: 1.0, arm_alpha: 1.0, label: true, alpha: 1.0, big: false }
     }
 }
 
@@ -248,9 +277,9 @@ pub fn draw(quads: &mut QuadRenderer, v: &Vinyl, x: f32, y: f32, s: f32, art: &A
     // 所以這層不必轉 —— 看得出在轉的是中央那張封面
     // 陰影照 CSS 的 0 34px 90px（那邊的封面大約 400px 寬，所以 ×u/4）；
     // 這裡的 blur 是 smoothstep 的半寬，取 CSS 模糊半徑的一半
-    quads.set_fx(fx.disc_alpha, 0.0);
+    quads.set_fx(fx.disc_alpha * fx.alpha, 0.0);
     quads.push(at(CX, CY, 2.0 * R * ds).vinyl().shadow(0.0, 8.5 * u, 11.0 * u, -u, [0.0, 0.0, 0.0, 0.75]));
-    quads.set_fx(1.0, 0.0);
+    quads.set_fx(fx.alpha, 0.0);
     // 標籤 = 封面，唱片直徑的 62%
     if fx.label {
         quads.push_tex(
@@ -261,24 +290,29 @@ pub fn draw(quads: &mut QuadRenderer, v: &Vinyl, x: f32, y: f32, s: f32, art: &A
     }
     // 軸心（跟溝紋一起長出來）
     let sp = 2.0 * R * 0.032 * ds;
-    quads.set_fx(fx.disc_alpha, 0.0);
+    quads.set_fx(fx.disc_alpha * fx.alpha, 0.0);
     quads.push(at(CX, CY, sp).color(rgb(0x7a7d85, 1.0)));
     quads.push(at(CX, CY, sp * 0.5).color(rgb(0x0b0b0e, 1.0)));
-    quads.set_fx(fx.arm_alpha, 0.0);
+    quads.set_fx(fx.arm_alpha * fx.alpha, 0.0);
 
     // 磁頭：先影子再本體。抬起時影子拉遠變淡、本體微微放大
     let l = v.lift.clamp(0.0, 1.0);
     let mix = |a: f32, b: f32| a + (b - a) * l;
+    // 兩支的唱針在同一個半徑上，進度、換歌時擺動、暫停抬起都跟左欄那支一樣
+    let (rot, pivot, flip, size) =
+        if fx.big { (big_arm_for(radius_at(v.arm)), [BIG_PX, BIG_PY], -1.0, BIG_SCALE) } else { (v.arm, [PX, PY], 1.0, 1.0) };
     let sh = Frame {
         x,
         y,
         u,
-        rot: v.arm,
-        scale: mix(1.0, 1.01),
-        off: [mix(0.7, 2.2) * u, mix(1.1, 3.4) * u],
+        rot,
+        scale: mix(1.0, 1.01) * size,
+        off: [mix(0.7, 2.2) * u * size, mix(1.1, 3.4) * u * size],
+        pivot,
+        flip,
     };
     arm(quads, &sh, Some(mix(0.55, 0.32)));
-    let body = Frame { x, y, u, rot: v.arm, scale: mix(1.0, 1.018), off: [0.0, 0.0] };
+    let body = Frame { x, y, u, rot, scale: mix(1.0, 1.018) * size, off: [0.0, 0.0], pivot, flip };
     arm(quads, &body, None);
     quads.set_fx(1.0, 0.0);
 }
@@ -300,11 +334,33 @@ mod tests {
     #[test]
     fn 唱針真的落在算出來的半徑上() {
         for r in [R_OUTER, R_INNER] {
-            let f = Frame { x: 0.0, y: 0.0, u: 1.0, rot: arm_for(r), scale: 1.0, off: [0.0, 0.0] };
+            let f = Frame { x: 0.0, y: 0.0, u: 1.0, rot: arm_for(r), scale: 1.0, off: [0.0, 0.0], pivot: [PX, PY], flip: 1.0 };
             let tip = f.map([PX, PY + dist()]);
             let got = (tip[0] - CX).hypot(tip[1] - CY);
             assert!((got - r).abs() < 0.01, "要 {r} 得到 {got}");
         }
+    }
+
+    #[test]
+    fn 大唱片的唱針跟左欄那支在同一個半徑而且落在露出來的左半邊() {
+        let mut last = f32::MAX;
+        for i in 0..=20 {
+            let r = R_OUTER + (R_INNER - R_OUTER) * i as f32 / 20.0;
+            assert!((radius_at(arm_for(r)) - r).abs() < 0.01);
+            let f = Frame { x: 0.0, y: 0.0, u: 1.0, rot: big_arm_for(r), scale: BIG_SCALE, off: [0.0, 0.0], pivot: [BIG_PX, BIG_PY], flip: -1.0 };
+            let tip = f.map([PX, PY + dist()]);
+            assert!(((tip[0] - CX).hypot(tip[1] - CY) - r).abs() < 0.01, "半徑 {r} 對不上");
+            assert!(tip[0] < CX && tip[0] > CX - R, "唱針要在看得到的左半邊");
+            // 臂管不壓到中央的專輯
+            let (a, b) = (f.map([PX, PY]), tip);
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let t = (((CX - a[0]) * dx + (CY - a[1]) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+            assert!((a[0] + dx * t - CX).hypot(a[1] + dy * t - CY) > R * 0.62, "臂管壓到專輯");
+            assert!(r < last);
+            last = r;
+        }
+        // 支點與配重整個在唱片外面
+        assert!((BIG_PX - CX).hypot(BIG_PY - CY) > R + 6.0 * BIG_SCALE);
     }
 
     #[test]

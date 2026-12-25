@@ -19,6 +19,7 @@ mod spotcap;
 pub mod umx;
 pub mod verify;
 
+use crate::i18n::{tr, trf};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{self, Config, Paths};
 use crate::lyrics::Lyrics;
 use crate::player::{NowPlaying, Shared};
+use crate::sync::lock;
 use verify::{Clip, Seg, Verdict};
 
 const RATE: f64 = 48_000.0;
@@ -236,7 +238,7 @@ pub fn poll(np: Option<&NowPlaying>, sure: bool) {
         pos,
         playing: t.playing,
         dur: t.duration_ms,
-        local: t.source == "smtc",
+        local: t.local(),
         sure,
     }));
 }
@@ -618,7 +620,7 @@ pub fn start(cfg: &Config, paths: &Paths, shared: Arc<Shared>, refetch: Sender<N
     if std::env::var_os("VITRO_NO_ALIGN").is_some() {
         return;
     }
-    *IDLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Worker {
+    *lock(&IDLE) = Some(Worker {
         dir: paths.lyrics.clone(),
         model_path: paths.data.join("models").join("umx-vocals-b62c91ce.pth"),
         log: paths.cache.join("align.log"),
@@ -641,7 +643,7 @@ pub fn start(cfg: &Config, paths: &Paths, shared: Arc<Shared>, refetch: Sender<N
 
 /// 開工人的執行緒。只開一次，之後關掉只是不送東西過去
 fn spawn() {
-    let Some(mut w) = IDLE.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    let Some(mut w) = lock(&IDLE).take() else { return };
     // 30 秒的封包約 3000 個；模型一次算 1～2 秒，留足夠的空間
     let (tx, rx) = std::sync::mpsc::sync_channel(8192);
     if TX.set(tx).is_err() {
@@ -655,8 +657,10 @@ fn spawn() {
 }
 
 fn lower_priority() {
+    #[cfg(windows)]
     use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
     // SAFETY: 只改自己這條執行緒的優先權
+    #[cfg(windows)]
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
@@ -756,10 +760,10 @@ impl Worker {
             return;
         }
         if !self.model_path.exists() {
-            self.shared.toast("下載歌詞對齊模型（36 MB）…");
+            self.shared.toast(tr("下載歌詞對齊模型（36 MB）…"));
             if let Err(e) = download(&self.model_path) {
                 crate::warn!("歌詞對齊模型下載失敗：{e}");
-                self.shared.toast("歌詞對齊模型下載失敗，30 分鐘後再試");
+                self.shared.toast(tr("歌詞對齊模型下載失敗，30 分鐘後再試"));
                 self.retry_at = Some(Instant::now() + Duration::from_secs(1800));
                 return;
             }
@@ -872,7 +876,7 @@ impl Worker {
             return;
         }
         self.asr.installing = true;
-        self.shared.toast("下載歌詞比對模型（500 MB）…");
+        self.shared.toast(tr("下載歌詞比對模型（500 MB）…"));
         let dir = self.asr.dir.clone();
         let _ = std::thread::Builder::new().name("asr-install".into()).spawn(move || {
             let r = verify::install(&dir).map_err(|e| format!("{e:#}"));
@@ -892,7 +896,7 @@ impl Worker {
             }
             Err(e) => {
                 crate::warn!("歌詞比對模型下載失敗：{e}");
-                self.shared.toast("歌詞比對模型下載失敗，30 分鐘後再試");
+                self.shared.toast(tr("歌詞比對模型下載失敗，30 分鐘後再試"));
                 self.asr.retry_at = Some(Instant::now() + Duration::from_secs(1800));
             }
         }
@@ -935,7 +939,7 @@ impl Worker {
             Err(e) => {
                 crate::warn!("whisper-cli 跑不起來：{e}");
                 self.log(&format!("聽不了 {id}：{e}"));
-                self.shared.toast("歌詞比對跑不起來，改回舊的判斷方式");
+                self.shared.toast(tr("歌詞比對跑不起來，改回舊的判斷方式"));
                 self.asr.broken = true;
                 for s in self.song.iter_mut().chain(self.parked.iter_mut()) {
                     s.text_todo = false;
@@ -1011,7 +1015,7 @@ impl Worker {
         ent.bad_text = true;
         save_entry(&self.dir, id, ent);
         if let Some(t) = now {
-            self.shared.toast("這份歌詞好像不是這首歌，換別的來源");
+            self.shared.toast(tr("這份歌詞好像不是這首歌，換別的來源"));
             let _ = self.refetch.send(t);
         }
         if let Some(s) = self.song.as_mut() {
@@ -1038,7 +1042,7 @@ impl Worker {
         self.log(&format!("全不符 {id}：撤回 {}", tried.join("、")));
         let now = self.shared.now.lock().ok().and_then(|g| g.clone()).filter(|t| t.id == id);
         if let Some(t) = now {
-            self.shared.toast("每份歌詞都對不上，換回原本的");
+            self.shared.toast(tr("每份歌詞都對不上，換回原本的"));
             let _ = self.refetch.send(t);
         }
     }
@@ -1151,9 +1155,9 @@ impl Worker {
             let (t0, t1) = (center(j), center(j + 1));
             let a = (t0 / CELL_MS as f64).ceil().max(0.0) as usize;
             let b = ((t1 / CELL_MS as f64).ceil().max(0.0) as usize).min(s.db.len());
-            for c in a..b {
+            for (c, v) in s.db.iter_mut().enumerate().take(b).skip(a) {
                 let w = ((c as f64 * CELL_MS as f64 - t0) / (t1 - t0)) as f32;
-                s.db[c] = db[j] * (1.0 - w) + db[j + 1] * w;
+                *v = db[j] * (1.0 - w) + db[j + 1] * w;
             }
         }
         mute_silent(&mut s.db, &run, start);
@@ -1309,7 +1313,7 @@ impl Worker {
                 self.log(&format!("逐字 {id}：沒補成：{e}"));
                 if e.contains("開不起來") {
                     crate::warn!("whisper-cli 跑不起來：{e}");
-                    self.shared.toast("逐句補逐字跑不起來");
+                    self.shared.toast(tr("逐句補逐字跑不起來"));
                     self.asr.broken = true;
                 }
                 None
@@ -1334,9 +1338,9 @@ impl Worker {
             return;
         }
         let Ok(mut g) = self.shared.lyrics.lock() else { return };
-        let Some(l) = g.as_mut() else { return };
+        let Some(l) = g.as_mut().map(Arc::make_mut) else { return };
         if (l.auto_ms - ms).abs() >= 100 && l.offset_ms == 0 && ms != 0 {
-            self.shared.toast(format!("歌詞時間自動校正 {:+.1} 秒", ms as f64 / 1000.0));
+            self.shared.toast(trf("歌詞時間自動校正 {0} 秒", &[&format!("{:+.1}", ms as f64 / 1000.0)]));
         }
         l.auto_ms = ms;
     }
@@ -1365,7 +1369,7 @@ impl Worker {
                 s.lyrics = None;
             }
             if let Some(t) = now {
-                self.shared.toast("這首的聲音對不上歌詞，換回原本的歌詞");
+                self.shared.toast(tr("這首的聲音對不上歌詞，換回原本的歌詞"));
                 let _ = self.refetch.send(t);
             }
             return;
@@ -1377,7 +1381,7 @@ impl Worker {
         save_entry(&self.dir, id, ent);
         self.log(&format!("配錯 {id} {provider}"));
         if let Some(t) = now {
-            self.shared.toast("這份歌詞好像不是這首歌，換別的來源");
+            self.shared.toast(tr("這份歌詞好像不是這首歌，換別的來源"));
             let _ = self.refetch.send(t);
         }
         if let Some(s) = self.song.as_mut() {
@@ -1388,7 +1392,7 @@ impl Worker {
 }
 
 fn download(dst: &Path) -> anyhow::Result<()> {
-    let http = reqwest::blocking::Client::builder()
+    let http = crate::config::http()
         .user_agent(config::user_agent())
         // Zenodo 實測只有 285 KB/s，36 MB 要兩分多鐘
         .timeout(Duration::from_secs(1200))

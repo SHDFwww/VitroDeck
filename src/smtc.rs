@@ -14,7 +14,6 @@
 //! 呼叫 [`init_apartment`] 之後再 [`Smtc::new`]，而且整個生命週期都待在
 //! 同一條執行緒上 —— 跟 Python 版把它關在自己的 asyncio loop 裡是同一個理由。
 
-use md5::{Digest, Md5};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
     GlobalSystemMediaTransportControlsSessionManager as Manager,
@@ -28,52 +27,7 @@ use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 /// 中間差這麼多個 100 奈秒。
 const EPOCH_DELTA_TICKS: i64 = 116_444_736_000_000_000;
 
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Track {
-    pub id: String,
-    pub title: String,
-    pub artist: String,
-    pub album: String,
-    pub playing: bool,
-    pub progress_ms: i64,
-    pub duration_ms: i64,
-    pub shuffle: bool,
-    pub repeat: Repeat,
-    pub track_number: i32,
-    /// Spotify 給的原始時間軸：（Position 毫秒, LastUpdatedTime, 讀的當下），後兩個是 WinRT 時刻（100 ns）。
-    /// 研究位置誤差用（`VITRO_ALIGN_REC`）
-    pub stamp: Option<(i64, i64, i64)>,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Repeat {
-    #[default]
-    Off,
-    Track,
-    Context,
-}
-
-impl Repeat {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Repeat::Off => "off",
-            Repeat::Track => "track",
-            Repeat::Context => "context",
-        }
-    }
-}
-
-/// 跨來源一致的曲目識別。SMTC 沒有平台 ID，而且歌詞快取的檔名不能直接用中文
-/// （會被正規化成一堆底線而互相覆蓋），所以統一雜湊。
-///
-/// 演算法刻意跟 Python 版一模一樣（md5 的前 20 個十六進位字元），
-/// 這樣兩邊可以共用同一份歌詞快取。
-pub fn track_key(artist: &str, title: &str, album: &str) -> String {
-    let raw = format!("{artist}|{title}|{album}").to_lowercase();
-    let digest = Md5::digest(raw.as_bytes());
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    format!("k{}", &hex[..20])
-}
+pub use crate::media::{Repeat, Track, track_key};
 
 /// COM 要在每條會碰 WinRT 的執行緒上初始化一次。用 MTA 是因為我們不開訊息迴圈
 /// —— 非同步完成回呼會走執行緒池，不需要泵訊息就能被 pollster 等到。

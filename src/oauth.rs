@@ -7,19 +7,24 @@
 //! 埠號不能隨便挑：Spotify 只認註冊時填的那一個 redirect URI，而且從
 //! 2025-04 起只放行 `http://127.0.0.1:PORT` 字面位址，`localhost` 會被拒。
 
+use crate::i18n::{tr, trf};
 use std::time::{Duration, Instant};
 
-const PAGE_OK: &str = r#"<!doctype html><meta charset="utf-8">
+/// 授權完成／失敗後瀏覽器上看到的那頁
+fn page(ok: bool) -> String {
+    let (head, body) = if ok {
+        (tr("授權完成"), tr("可以關掉這個分頁，回到 VitroDeck。"))
+    } else {
+        (tr("授權沒有完成"), tr("回到 VitroDeck 再試一次。"))
+    };
+    format!(
+        r#"<!doctype html><meta charset="utf-8">
 <title>VitroDeck</title>
-<style>body{background:#111;color:#eee;font:16px system-ui;display:grid;
-place-items:center;height:100vh;margin:0}div{text-align:center}</style>
-<div><h2>授權完成</h2><p>可以關掉這個分頁，回到 VitroDeck。</p></div>"#;
-
-const PAGE_BAD: &str = r#"<!doctype html><meta charset="utf-8">
-<title>VitroDeck</title>
-<style>body{background:#111;color:#eee;font:16px system-ui;display:grid;
-place-items:center;height:100vh;margin:0}div{text-align:center}</style>
-<div><h2>授權沒有完成</h2><p>回到 VitroDeck 再試一次。</p></div>"#;
+<style>body{{background:#111;color:#eee;font:16px system-ui;display:grid;
+place-items:center;height:100vh;margin:0}}div{{text-align:center}}</style>
+<div><h2>{head}</h2><p>{body}</p></div>"#
+    )
+}
 
 pub struct Callback {
     pub code: String,
@@ -29,13 +34,13 @@ pub struct Callback {
 /// 擋在這裡等使用者在瀏覽器上按下同意。逾時或使用者拒絕都回 `Err`。
 pub fn wait_for_callback(port: u16, timeout: Duration) -> anyhow::Result<Callback> {
     let server = tiny_http::Server::http(("127.0.0.1", port))
-        .map_err(|e| anyhow::anyhow!("埠 {port} 開不起來：{e}"))?;
+        .map_err(|e| anyhow::anyhow!(trf("埠 {0} 開不起來：{1}", &[&port, &e])))?;
     let deadline = Instant::now() + timeout;
 
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            anyhow::bail!("等太久了，沒等到授權回呼");
+            anyhow::bail!(tr("等太久了，沒等到授權回呼"));
         }
         let Some(req) = server.recv_timeout(left)? else { continue };
 
@@ -63,7 +68,7 @@ pub fn wait_for_callback(port: u16, timeout: Duration) -> anyhow::Result<Callbac
         }
 
         let ok = code.is_some() && state.is_some() && error.is_none();
-        let body = if ok { PAGE_OK } else { PAGE_BAD };
+        let body = page(ok);
         let resp = tiny_http::Response::from_string(body).with_header(
             tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..])
                 .unwrap(),
@@ -71,7 +76,7 @@ pub fn wait_for_callback(port: u16, timeout: Duration) -> anyhow::Result<Callbac
         let _ = req.respond(resp);
 
         if let Some(e) = error {
-            anyhow::bail!("使用者或 Spotify 拒絕了授權：{e}");
+            anyhow::bail!(trf("使用者或 Spotify 拒絕了授權：{0}", &[&e]));
         }
         if let (Some(code), Some(state)) = (code, state) {
             return Ok(Callback { code, state });
@@ -94,6 +99,12 @@ pub fn wait_for_callback(port: u16, timeout: Duration) -> anyhow::Result<Callbac
 /// Rust 只有在引數含空白時才會自動加引號，`&` 不算，所以這裡得自己拼
 /// 整條命令列（`raw_arg` 不做任何跳脫）。網址是 base64 與百分號編碼，
 /// 不可能出現 `"`，所以直接包起來是安全的。
+#[cfg(target_os = "android")]
+pub fn open_in_browser(url: &str) -> std::io::Result<()> {
+    if crate::droid::open_url(url) { Ok(()) } else { Err(std::io::Error::other(tr("開不了瀏覽器"))) }
+}
+
+#[cfg(windows)]
 pub fn open_in_browser(url: &str) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;
     std::process::Command::new("cmd")

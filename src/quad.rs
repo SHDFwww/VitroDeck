@@ -102,6 +102,12 @@ impl Quad {
         self
     }
 
+    /// 柔邊的光團：中心照 `color`，到矩形邊緣（要是正方形）淡成透明，加抖色免得大片漸層出現色帶
+    pub fn blob(mut self) -> Self {
+        self.border[1] = 6.0;
+        self
+    }
+
     /// 換成三角形。`right` 決定指向哪邊，`round` 是尖角的收斂量。
     ///
     /// 播放鍵這種東西不用字型畫 —— `▶` 在 Windows 會被 Segoe UI Emoji

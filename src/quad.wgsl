@@ -166,7 +166,7 @@ fn vinyl(p: vec2<f32>, r: f32) -> vec3<f32> {
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let half = in.i_rect.zw * 0.5;
     // border.y 是形狀種類：0=圓角矩形 1=右指三角形 2=左指三角形 3=愛心 4=黑膠唱片
-    // 5=右緣漸淡的直角矩形（radius.x 是淡出寬度）。
+    // 5=右緣漸淡的直角矩形（radius.x 是淡出寬度） 6=柔邊光團（在最後面整個換掉）。
     // 三角形的「圓角」用 radius.x 當內縮量，收出來的尖角才不會刺。
     let kind = in.i_border.y;
     var sd: f32;
@@ -245,6 +245,13 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         let shadow = vec4<f32>(in.i_shadow_color.rgb, 1.0) * sa;
         // 陰影墊在本體底下
         out = out + shadow * (1.0 - out.a);
+    }
+    if (kind > 5.5) {
+        let t = clamp(1.0 - length(in.local) / half.x, 0.0, 1.0);
+        let a = t * t * (3.0 - 2.0 * t) * in.i_color.a;
+        // 一階以內的固定雜訊，打散 8 位元漸層的階梯
+        let n = fract(52.9829189 * fract(dot(in.pos.xy, vec2<f32>(0.06711056, 0.00583715)))) - 0.5;
+        out = vec4<f32>(in.i_color.rgb * a + vec3<f32>(n / 255.0 * step(0.0001, a)), a);
     }
     return out;
 }

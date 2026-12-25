@@ -9,6 +9,7 @@
 //!
 //! 全域一份（跟 `ledfeed` 一樣）：poller 換歌時要改提示文字。
 
+use crate::sync::lock;
 use std::cell::RefCell;
 use std::sync::Mutex;
 
@@ -60,7 +61,7 @@ struct Handle {
 static TRAY: Mutex<Option<Handle>> = Mutex::new(None);
 
 pub fn running() -> bool {
-    TRAY.lock().unwrap().is_some()
+    lock(&TRAY).is_some()
 }
 
 /// 開圖示。已經開著就什麼都不做。圖示加不上去回傳 `false` ——
@@ -96,7 +97,7 @@ pub fn start(
 
 /// 拿掉圖示並結束那條執行緒。
 pub fn stop() {
-    if let Some(h) = TRAY.lock().unwrap().take() {
+    if let Some(h) = lock(&TRAY).take() {
         unsafe {
             let _ = PostMessageW(Some(HWND(h.hwnd as _)), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
@@ -105,7 +106,7 @@ pub fn stop() {
 
 /// 改滑鼠停在圖示上時的提示（正在播的歌）。圖示沒開就忽略。
 pub fn set_tip(text: &str) {
-    let mut g = TRAY.lock().unwrap();
+    let mut g = lock(&TRAY);
     let Some(h) = g.as_mut() else { return };
     if h.tip == text {
         return;
@@ -136,9 +137,9 @@ unsafe fn create(on_cmd: Box<dyn Fn(Cmd)>, menu: Box<dyn Fn() -> Vec<Item>>) -> 
         let icon = own.or_else(|_| LoadIconW(None, IDI_APPLICATION)).unwrap_or_default();
         let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
         ST.with(|s| *s.borrow_mut() = Some(State { on_cmd, menu, icon, own_icon, taskbar_created }));
-        *TRAY.lock().unwrap() = Some(Handle { hwnd: hwnd.0 as isize, tip: "VitroDeck".into() });
+        *lock(&TRAY) = Some(Handle { hwnd: hwnd.0 as isize, tip: "VitroDeck".into() });
         if !notify(hwnd, NIM_ADD) {
-            *TRAY.lock().unwrap() = None;
+            *lock(&TRAY) = None;
             let _ = DestroyWindow(hwnd);
             return false;
         }
@@ -149,7 +150,7 @@ unsafe fn create(on_cmd: Box<dyn Fn(Cmd)>, menu: Box<dyn Fn() -> Vec<Item>>) -> 
 /// 加上或更新圖示。提示文字從全域那份拿。
 unsafe fn notify(hwnd: HWND, op: windows::Win32::UI::Shell::NOTIFY_ICON_MESSAGE) -> bool {
     let icon = ST.with(|s| s.borrow().as_ref().map(|s| s.icon)).unwrap_or_default();
-    let tip = TRAY.lock().unwrap().as_ref().map(|h| h.tip.clone()).unwrap_or_default();
+    let tip = lock(&TRAY).as_ref().map(|h| h.tip.clone()).unwrap_or_default();
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,

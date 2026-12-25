@@ -48,6 +48,26 @@ pub enum Svg {
     ChevronLeft,
     /// 選中
     Check,
+    /// 關閉（Android 設定畫面左下角）
+    Close,
+    // 以下是 Android 替鍵盤操作補的按鈕
+    /// 搜尋（鍵盤的 /）
+    Search,
+    /// 歌詞時間 -100 ms／+100 ms／歸零（鍵盤的 [ ] 0）
+    Minus,
+    Plus,
+    Reset,
+    /// 歌詞翻譯開關（鍵盤的 T）
+    Translate,
+    // 以下是瀏覽面板用的
+    /// 待播清單
+    Queue,
+    /// 加到待播
+    Enqueue,
+    Pencil,
+    Trash,
+    /// 拖著改順序的把手
+    Grip,
 }
 
 const SPEAKER: &str = r##"<path fill="#fff" d="M4 9.5h3.2L12 5.5v13l-4.8-4H4z"/>"##;
@@ -104,6 +124,27 @@ impl Svg {
             ),
             Svg::ChevronLeft => (p("M14.5 5.5 8 12l6.5 6.5"), false, 2.3),
             Svg::Check => (p("M5 12.5l4.5 4.5L19 7.5"), false, 2.4),
+            Svg::Close => (p("M6.5 6.5l11 11M17.5 6.5l-11 11"), false, 2.3),
+            Svg::Search => (p("M10.5 17a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13zM15.3 15.3 20 20"), false, 1.9),
+            Svg::Minus => (p("M6 12h12"), false, 1.9),
+            Svg::Plus => (p("M12 6v12M6 12h12"), false, 1.9),
+            Svg::Reset => (p("M5.5 12a6.5 6.5 0 1 0 1.9-4.6M5 4.5v3.9h3.9"), false, 1.9),
+            Svg::Translate => (p("M3.5 5.5h9M8 3.5v2M5.5 5.5c.9 3 3 5.3 5.8 6.7M10.5 5.5c-.9 3-3 5.3-6.3 6.9M12.5 20.5l4-9 4 9M14 17h5"), false, 1.7),
+            Svg::Queue => (
+                p("M4 6h16M4 12h9M4 18h9") + r##"<path fill="#fff" stroke="none" d="M16.2 11.4v7.2a.6.6 0 0 0 .92.5l5.4-3.6a.6.6 0 0 0 0-1l-5.4-3.6a.6.6 0 0 0-.92.5z"/>"##,
+                false,
+                1.9,
+            ),
+            Svg::Enqueue => (p("M4 6h16M4 12h9M4 18h9M18.5 12v8M14.5 16h8"), false, 1.9),
+            Svg::Pencil => (p("M4.5 19.5l.9-4L16 4.9a1.6 1.6 0 0 1 2.3 0l.8.8a1.6 1.6 0 0 1 0 2.3L8.5 18.6z"), false, 1.8),
+            Svg::Trash => (p("M4.5 7h15M9.5 7V4.8h5V7M6.5 7l.8 12.5h9.4L17.5 7M10.2 10.5v5.5M13.8 10.5v5.5"), false, 1.8),
+            Svg::Grip => (
+                [(9.0, 6.0), (15.0, 6.0), (9.0, 12.0), (15.0, 12.0), (9.0, 18.0), (15.0, 18.0)]
+                    .map(|(x, y)| format!(r##"<circle fill="#fff" stroke="none" cx="{x}" cy="{y}" r="1.5"/>"##))
+                    .concat(),
+                false,
+                1.9,
+            ),
         }
     }
 }
@@ -145,10 +186,13 @@ mod tests {
             Svg::Shuffle, Svg::Prev, Svg::Play, Svg::Pause, Svg::Next, Svg::Repeat, Svg::Heart,
             Svg::HeartFilled, Svg::Device, Svg::Vol, Svg::VolLow, Svg::VolMute, Svg::Gear, Svg::Monitor, Svg::Person,
             Svg::Mic, Svg::Disc, Svg::Pip, Svg::Bars, Svg::Film, Svg::Info, Svg::ChevronLeft, Svg::Check,
+            Svg::Close, Svg::Search, Svg::Minus, Svg::Plus, Svg::Reset, Svg::Translate,
         ] {
             let px = rasterize(ic, 19);
             let ink: u32 = px.chunks_exact(4).map(|p| p[3] as u32).sum();
-            assert!(ink > 255 * 20, "{ic:?} 幾乎是空的（{ink}）");
+            // 減號只有一條短橫線，墨本來就少
+            let min = if matches!(ic, Svg::Minus) { 255 * 10 } else { 255 * 20 };
+            assert!(ink > min, "{ic:?} 幾乎是空的（{ink}）");
         }
     }
 

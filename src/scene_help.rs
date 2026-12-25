@@ -2,6 +2,7 @@
 //!
 //! 對應表跟 web 版一致（`app.js` 的 `onkeydown`），這樣兩邊的手感一樣。
 
+use crate::i18n::{tk, tr, trf};
 use crate::gfx::{self, Gpu, Offscreen};
 use crate::glass::{Glass, Panel};
 use crate::quad::{Quad, QuadRenderer};
@@ -11,44 +12,45 @@ use crate::ui::Rect;
 
 /// (鍵, 說明)。空字串的鍵當成分隔標題。
 const KEYS: &[(&str, &str)] = &[
-    ("", "切換"),
-    ("Tab", "封面流 → 歌詞 → 視覺效果"),
-    ("← →", "上一張／下一張專輯"),
-    ("Esc Backspace", "從曲目回到封面流"),
-    ("l", "封面流 ⇄ 歌詞"),
-    ("PgUp PgDn", "一次跳十張"),
-    ("Home End", "跳到頭／尾"),
-    ("Enter / 點封面", "展開這張／播放這首；旁邊的：捲過去"),
-    ("/", "搜尋（Esc 取消，Enter 播放）"),
-    ("a–z", "跳到下一張以該字母開頭的"),
-    ("", "播放"),
-    ("空白鍵", "播放／暫停"),
-    ("↑ ↓", "上一首／下一首（每一頁都是）"),
-    ("x", "隨機播放"),
-    ("e", "循環模式"),
-    ("d", "選播放裝置"),
-    ("", "畫面"),
-    ("F11", "全螢幕 → 跨所有螢幕 → 視窗"),
-    ("- = \\", "封面大小（縮小／放大／回到 100%）"),
-    ("s", "專輯排序"),
-    ("r", "重抓收藏清單"),
-    ("k", "KTV 提詞（封面流頂端）"),
-    ("v", "唱片模式（歌詞頁）"),
-    ("t", "歌詞翻譯（歌詞頁）"),
-    ("[ ]　0", "歌詞時間 ∓100ms／歸零"),
-    ("", "視覺效果"),
-    ("← →", "上一個／下一個 preset"),
-    ("/ 或 Enter", "preset 選單（打字篩選、↑↓ 預覽）"),
-    ("p", "鎖定目前這個，不自動換"),
-    ("c", "切換分類"),
-    ("h", "加入／移除我的最愛"),
-    ("f", "影格上限"),
-    ("", "其他"),
-    (", ", "設定"),
-    ("?", "這張表"),
-    ("i", "關於／中斷 Spotify 連結"),
-    ("Esc", "退回一步（不會關程式）"),
-    ("q", "關閉程式"),
+    ("", tk("切換")),
+    ("Tab", tk("封面流 → 歌詞 → 視覺效果")),
+    ("← →", tk("上一張／下一張專輯")),
+    ("Esc Backspace", tk("從曲目回到封面流")),
+    ("l", tk("封面流 ⇄ 歌詞")),
+    ("PgUp PgDn", tk("一次跳十張")),
+    ("Home End", tk("跳到頭／尾")),
+    (tk("Enter / 點封面"), tk("展開這張／播放這首；旁邊的：捲過去")),
+    ("/", tk("搜尋（Esc 取消，Enter 播放）")),
+    ("a–z", tk("跳到下一張以該字母開頭的")),
+    ("Ctrl+F", tk("線上瀏覽（要先在設定打開）")),
+    ("", tk("播放")),
+    (tk("空白鍵"), tk("播放／暫停")),
+    ("↑ ↓", tk("上一首／下一首（每一頁都是）")),
+    ("x", tk("隨機播放")),
+    ("e", tk("循環模式")),
+    ("d", tk("選播放裝置")),
+    ("", tk("畫面")),
+    ("F11", tk("全螢幕 → 跨所有螢幕 → 視窗")),
+    ("- = \\", tk("封面大小（縮小／放大／回到 100%）")),
+    ("s", tk("專輯排序")),
+    ("r", tk("重抓收藏清單")),
+    ("k", tk("KTV 提詞（封面流頂端）")),
+    ("v", tk("唱片模式（歌詞頁）")),
+    ("t", tk("歌詞翻譯（歌詞頁）")),
+    ("[ ]　0", tk("歌詞時間 ∓100ms／歸零")),
+    ("", tk("視覺效果")),
+    ("← →", tk("上一個／下一個 preset")),
+    (tk("/ 或 Enter"), tk("preset 選單（打字篩選、↑↓ 預覽）")),
+    ("p", tk("鎖定目前這個，不自動換")),
+    ("c", tk("切換分類")),
+    ("h", tk("加入／移除我的最愛")),
+    ("f", tk("影格上限")),
+    ("", tk("其他")),
+    (", ", tk("設定")),
+    ("?", tk("這張表")),
+    ("i", tk("關於／中斷 Spotify 連結")),
+    ("Esc", tk("退回一步（不會關程式）")),
+    ("q", tk("關閉程式")),
 ];
 
 const ROW_H: f32 = 26.0;
@@ -117,11 +119,11 @@ pub fn render(
     // 版面整個乘了 k，字要頂端對齊（`push` 預設是讓放大的字留在原本那行的中線）
     let top = |text: &Text, y: f32, line: f32| y + text.lift(line);
     let t = theme::ty::TITLE;
-    text.push("快捷鍵", panel.x + theme::space::PANEL_X * k, top(text, panel.y + theme::space::PANEL_TITLE_Y * k, t.line),
+    text.push(tr("快捷鍵"), panel.x + theme::space::PANEL_X * k, top(text, panel.y + theme::space::PANEL_TITLE_Y * k, t.line),
               t.size, t.line, theme::ink(0.95), 600, None, None);
     for (i, (key, desc)) in KEYS.iter().enumerate() {
         // Tab 那列跟著視覺效果開關變
-        let desc = if *key == "Tab" && !viz_on { "封面流 ⇄ 歌詞" } else { desc };
+        let desc = tr(if *key == "Tab" && !viz_on { tk("封面流 ⇄ 歌詞") } else { desc });
         let col = i / rows;
         let row = i % rows;
         let x = panel.x + 22.0 * k + col as f32 * (col_w + 12.0 * k);
@@ -133,13 +135,12 @@ pub fn render(
         }
         let c = theme::ty::CAPTION;
         let y = top(text, y, c.line);
-        text.push(key, x, y, c.size, c.line, theme::ink(0.92), 600, Some(120.0 * k), None);
+        text.push(tr(key), x, y, c.size, c.line, theme::ink(0.92), 600, Some(120.0 * k), None);
         text.push(desc, x + 128.0 * k, y, c.size, c.line, theme::ink(0.62), 400, Some(col_w - 128.0 * k), None);
     }
-    let foot = format!(
-        "再按一次 ? 或 Esc 關掉　·　VitroDeck {}　·　{}",
-        crate::config::VERSION,
-        crate::config::GUIDE_URL
+    let foot = trf(
+        "再按一次 ? 或 Esc 關掉　·　VitroDeck {0}　·　{1}",
+        &[&crate::config::VERSION, &crate::config::GUIDE_URL],
     );
     let hint = theme::ty::HINT;
     text.push(&foot, panel.x + 22.0 * k, top(text, panel.y + panel.h - 26.0 * k, hint.line), hint.size, hint.line,

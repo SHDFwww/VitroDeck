@@ -187,7 +187,7 @@ fn decode(bytes: &[u8]) -> Decoded {
 }
 
 fn worker(req_rx: Receiver<(String, PathBuf)>, done_tx: Sender<(String, Decoded)>) {
-    let http = reqwest::blocking::Client::builder()
+    let http = crate::config::http()
         .user_agent(crate::config::user_agent())
         .timeout(std::time::Duration::from_secs(20))
         .build()

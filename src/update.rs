@@ -12,6 +12,8 @@
 //! **接 Python 版的班**：Python 版重開新版時帶的是 `--after-update <pid> <ppid>`（onefile 有兩個程序），
 //! 所以 pid 收一個或兩個都要能處理。
 
+use crate::i18n::{tr, trf};
+use crate::sync::lock;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -84,7 +86,7 @@ pub fn installable_build() -> bool {
 
 impl Updater {
     pub fn stage(&self) -> Stage {
-        let s = self.stage.lock().unwrap().clone();
+        let s = lock(&self.stage).clone();
         match s {
             Stage::Downloading { .. } => Stage::Downloading {
                 done: self.done.load(Ordering::Relaxed),
@@ -95,7 +97,7 @@ impl Updater {
     }
 
     fn set(&self, s: Stage) {
-        *self.stage.lock().unwrap() = s;
+        *lock(&self.stage) = s;
     }
 
     pub fn page(&self) -> String {
@@ -111,15 +113,15 @@ impl Updater {
     pub fn label(&self) -> String {
         let v = crate::config::VERSION;
         match self.stage() {
-            Stage::Idle => format!("VitroDeck {v}（檢查更新）"),
-            Stage::Checking => "檢查中…".into(),
-            Stage::Latest => format!("VitroDeck {v}，已是最新版"),
-            Stage::Available { version, installable: true } => format!("有新版 {version}（按一下更新）"),
-            Stage::Available { version, .. } => format!("有新版 {version}（開下載頁）"),
-            Stage::Downloading { done, total } if total > 0 => format!("下載中 {}%", done * 100 / total),
-            Stage::Downloading { .. } => "下載中…".into(),
-            Stage::Failed(e) => format!("更新失敗：{e}"),
-            Stage::Ready => "更新好了，重新開啟中…".into(),
+            Stage::Idle => trf("VitroDeck {0}（檢查更新）", &[&v]),
+            Stage::Checking => tr("檢查中…").into(),
+            Stage::Latest => trf("VitroDeck {0}，已是最新版", &[&v]),
+            Stage::Available { version, installable: true } => trf("有新版 {0}（按一下更新）", &[&version]),
+            Stage::Available { version, .. } => trf("有新版 {0}（開下載頁）", &[&version]),
+            Stage::Downloading { done, total } if total > 0 => trf("下載中 {0}%", &[&(done * 100 / total)]),
+            Stage::Downloading { .. } => tr("下載中…").into(),
+            Stage::Failed(e) => trf("更新失敗：{0}", &[&e]),
+            Stage::Ready => tr("更新好了，重新開啟中…").into(),
         }
     }
 
@@ -136,15 +138,15 @@ impl Updater {
                 let newer = ver_tuple(&rel.version) > ver_tuple(crate::config::VERSION) && !rel.url.is_empty();
                 if newer {
                     let installable = installable_build() && !rel.sha.is_empty();
-                    *me.toast.lock().unwrap() = Some(format!("有新版 {}，到設定更新", rel.version));
+                    *lock(&me.toast) = Some(trf("有新版 {0}，到設定更新", &[&rel.version]));
                     me.set(Stage::Available { version: rel.version.clone(), installable });
                 } else {
                     me.set(Stage::Latest);
                     if !quiet {
-                        *me.toast.lock().unwrap() = Some("已是最新版".into());
+                        *lock(&me.toast) = Some(tr("已是最新版").into());
                     }
                 }
-                *me.latest.lock().unwrap() = Some(rel);
+                *lock(&me.latest) = Some(rel);
             }
             Err(e) => {
                 crate::warn!("檢查更新失敗：{e:#}");
@@ -155,7 +157,7 @@ impl Updater {
 
     /// 下載、核對、換檔、啟動新版。成功就呼叫 `on_ready`（主程式收到就結束自己）。
     pub fn install(self: &Arc<Self>, on_ready: impl FnOnce() + Send + 'static) {
-        let Some(rel) = self.latest.lock().unwrap().clone() else { return };
+        let Some(rel) = lock(&self.latest).clone() else { return };
         if !matches!(self.stage(), Stage::Available { installable: true, .. }) {
             return;
         }
@@ -182,7 +184,7 @@ fn short(e: &anyhow::Error) -> String {
 }
 
 fn http() -> anyhow::Result<reqwest::blocking::Client> {
-    Ok(reqwest::blocking::Client::builder()
+    Ok(crate::config::http()
         .user_agent(crate::config::user_agent())
         .timeout(Duration::from_secs(30))
         .build()?)
@@ -200,7 +202,7 @@ fn fetch_latest() -> anyhow::Result<Option<Release>> {
     match r.status().as_u16() {
         404 => return Ok(None),
         // 未登入每小時 60 次，一般用不完
-        403 | 429 => anyhow::bail!("GitHub 限流，稍後再試"),
+        403 | 429 => anyhow::bail!(tr("GitHub 限流，稍後再試")),
         _ => {}
     }
     let rel: serde_json::Value = r.error_for_status()?.json()?;
@@ -244,16 +246,16 @@ fn install(rel: &Release, done: &Arc<AtomicU64>, total: &Arc<AtomicU64>) -> anyh
     })?;
     if got != rel.sha {
         let _ = std::fs::remove_file(&new);
-        anyhow::bail!("校驗碼不符");
+        anyhow::bail!(tr("校驗碼不符"));
     }
     let _ = std::fs::remove_file(&old); // 上次更新沒刪成的
     if std::fs::rename(&exe, &old).is_err() {
         let _ = std::fs::remove_file(&new);
-        anyhow::bail!("程式所在的資料夾不能寫入");
+        anyhow::bail!(tr("程式所在的資料夾不能寫入"));
     }
     if std::fs::rename(&new, &exe).is_err() {
         let _ = std::fs::rename(&old, &exe); // 換不上去就把舊的擺回來
-        anyhow::bail!("換不上新檔");
+        anyhow::bail!(tr("換不上新檔"));
     }
     // 沿用這次的啟動參數；上次更新附上的 --after-update 一定在最後，切掉
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -262,17 +264,22 @@ fn install(rel: &Release, done: &Arc<AtomicU64>, total: &Arc<AtomicU64>) -> anyh
     }
     // 測試旗標不能傳下去：新版帶著它啟動又會再更新一次，一路連鎖下去（實際發生過）
     args.retain(|a| a != "--update-selftest");
-    use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    std::process::Command::new(&exe)
-        .args(&args)
-        .arg("--after-update")
-        .arg(std::process::id().to_string())
-        .current_dir(exe.parent().unwrap_or(Path::new(".")))
-        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-        .spawn()?;
-    Ok(())
+    #[cfg(not(windows))]
+    anyhow::bail!(tr("這個平台不能自己換檔"));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        std::process::Command::new(&exe)
+            .args(&args)
+            .arg("--after-update")
+            .arg(std::process::id().to_string())
+            .current_dir(exe.parent().unwrap_or(Path::new(".")))
+            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+            .spawn()?;
+        Ok(())
+    }
 }
 
 fn with_suffix(p: &Path, suf: &str) -> PathBuf {
@@ -325,7 +332,7 @@ fn download(url: &str, dest: &Path, done: &Arc<AtomicU64>, total: &Arc<AtomicU64
                     let (done, errors) = (done.clone(), errors.clone());
                     std::thread::spawn(move || {
                         if let Err(e) = part(&client, &real, &dest, start, end, &done) {
-                            errors.lock().unwrap().push(e.to_string());
+                            lock(&errors).push(e.to_string());
                         }
                     })
                 })
@@ -333,8 +340,8 @@ fn download(url: &str, dest: &Path, done: &Arc<AtomicU64>, total: &Arc<AtomicU64
             for h in handles {
                 let _ = h.join();
             }
-            if let Some(e) = errors.lock().unwrap().first() {
-                anyhow::bail!("分段下載失敗：{e}");
+            if let Some(e) = lock(&errors).first() {
+                anyhow::bail!(trf("分段下載失敗：{0}", &[&e]));
             }
         }
     }
@@ -360,7 +367,7 @@ fn part(
     done: &AtomicU64,
 ) -> anyhow::Result<()> {
     let mut pos = start;
-    let mut last = anyhow::anyhow!("連線提早結束");
+    let mut last = anyhow::anyhow!(tr("連線提早結束"));
     for _ in 0..5 {
         let res = (|| -> anyhow::Result<()> {
             let mut r = client.get(url).header("Range", format!("bytes={pos}-{end}")).send()?;
@@ -420,6 +427,7 @@ pub fn after_update(args: &[String]) {
     let pids: Vec<u32> = args[i + 1..].iter().map_while(|a| a.parse().ok()).collect();
     let end = Instant::now() + Duration::from_secs(20);
     for pid in pids {
+        #[cfg(windows)]
         unsafe {
             use windows::Win32::Foundation::CloseHandle;
             use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};

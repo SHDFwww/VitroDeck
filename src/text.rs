@@ -9,6 +9,7 @@
 //! 字型與字級倍率是全域的（[`set_font`]），每個 `Text` 在 `begin` 時對一次版本號跟上。
 //! 中文與英文各自一個字型：排版前把字串切成中文段與英文段（[`script_runs`]），各段指定自己的字型。
 
+use crate::i18n::{self, Lang};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -20,8 +21,25 @@ use glyphon::{
 
 use crate::gfx::Gpu;
 
-/// 預設的中文字型。設定檔是空字串、或指定的字型這台電腦沒有，都用它
-pub const DEFAULT_FONT: &str = "Microsoft JhengHei";
+/// 預設的中文字型。設定檔是空字串、或指定的字型這台電腦沒有，都用它。
+/// 簡中介面用微軟雅黑：正黑體缺一部分簡體字，缺的會掉到別的字型，一句話兩種粗細
+#[cfg(not(target_os = "android"))]
+pub fn default_font() -> &'static str {
+    if i18n::get() == Lang::ZhCn { "Microsoft YaHei" } else { "Microsoft JhengHei" }
+}
+/// Android 版的預設字型是內建的辰宇落雁體 2.0。它缺很多簡體字，簡中介面改用手機自帶的思源黑體
+#[cfg(target_os = "android")]
+pub fn default_font() -> &'static str {
+    if i18n::get() == Lang::ZhCn { "Noto Sans CJK SC" } else { "ChenYuluoyan 2.0" }
+}
+/// Android 版內建的字型（都是 OFL 1.1，原檔照放，不裁字不改名）：辰宇落雁體 2.0、霞鶩文楷 TC。
+/// 文楷只放兩個字重：介面沒有比 400 細的字，粗體（600、700）用 Medium，跟電腦版一樣
+#[cfg(target_os = "android")]
+static BUNDLED_FONTS: [&[u8]; 3] = [
+    include_bytes!("../android/fonts/ChenYuluoyan-2.0-Thin.ttf"),
+    include_bytes!("../android/fonts/LXGWWenKaiTC-Regular.ttf"),
+    include_bytes!("../android/fonts/LXGWWenKaiTC-Medium.ttf"),
+];
 
 /// 使用者選的（英文字型, 中文字型, 字級倍率），`PREF_GEN` 每改一次加一
 static PREF: Mutex<(String, String, f32)> = Mutex::new((String::new(), String::new(), 1.0));
@@ -37,6 +55,11 @@ pub fn set_font(latin: &str, cjk: &str, scale: f32) {
         }
         *p = (latin.to_string(), cjk.to_string(), scale);
     }
+    PREF_GEN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 介面語言換了：下一次 `begin` 重挑預設字型、重列字型名稱
+pub fn refresh() {
     PREF_GEN.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -173,9 +196,12 @@ fn list_families(db: &fontdb::Database) -> Vec<FontFamily> {
             continue;
         }
         let local = |l: fontdb::Language| f.families.iter().find(|(_, x)| *x == l).map(|(n, _)| n.clone());
-        let name = local(fontdb::Language::Chinese_Taiwan)
-            .or_else(|| local(fontdb::Language::Chinese_HongKongSAR))
-            .unwrap_or_else(|| key.clone());
+        let name = match i18n::get() {
+            Lang::ZhTw => local(fontdb::Language::Chinese_Taiwan).or_else(|| local(fontdb::Language::Chinese_HongKongSAR)),
+            Lang::ZhCn => local(fontdb::Language::Chinese_PeoplesRepublicOfChina).or_else(|| local(fontdb::Language::Chinese_Singapore)),
+            Lang::En => None,
+        }
+        .unwrap_or_else(|| key.clone());
         out.push(FontFamily { key: key.clone(), name, cjk, latin });
     }
     // 中文組裡有中文名稱的（微軟正黑體、標楷體）排最前面，照字碼排的話會落到英文名稱後面。
@@ -227,10 +253,19 @@ impl Text {
     pub fn new(gpu: &Gpu, format: wgpu::TextureFormat) -> Self {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
-        db.set_sans_serif_family(DEFAULT_FONT);
-        // 語系固定繁中。字型裡沒有的字（例如英文手寫體裡的中文）照語系挑 fallback，
+        // fontdb 在 Android 上不找系統字型：程式內建的先放，手機自帶的 Noto CJK 等當缺字備援
+        #[cfg(target_os = "android")]
+        {
+            for f in BUNDLED_FONTS {
+                db.load_font_source(fontdb::Source::Binary(std::sync::Arc::new(f)));
+            }
+            db.load_fonts_dir("/system/fonts");
+        }
+        db.set_sans_serif_family(default_font());
+        // 語系只有繁中、簡中兩種（英文介面照繁中）。字型裡沒有的字（例如英文手寫體裡的中文）照語系挑 fallback，
         // 系統語系不是 zh-TW 時會挑到微軟雅黑，「啟」「查」之類的字變成簡體字形
-        let font_system = FontSystem::new_with_locale_and_db("zh-TW".into(), db);
+        let locale = if i18n::get() == Lang::ZhCn { "zh-CN" } else { "zh-TW" };
+        let font_system = FontSystem::new_with_locale_and_db(locale.into(), db);
         // 先問一次系統有沒有中文字型，沒有的話後面畫出來會整排豆腐，
         // 而且不會有任何錯誤 —— 寧可開場就講。
         let has_cjk = font_system
@@ -240,7 +275,7 @@ impl Text {
                 let n = n.to_lowercase();
                 n.contains("jhenghei") || n.contains("yahei") || n.contains("mingliu")
                     || n.contains("pmingliu") || n.contains("noto sans cjk")
-                    || n.contains("noto sans tc") || n.contains("song")
+                    || n.contains("noto sans tc") || n.contains("song") || n.contains("chenyu")
             }));
         if !has_cjk {
             crate::warn!("警告：系統字型裡找不到中文字型，歌詞會變成豆腐");
@@ -295,10 +330,13 @@ impl Text {
             return;
         }
         self.seen_gen = g;
+        self.families = None;
+        // 換語言時簡繁的方向會變，轉過的字不能再用
+        self.zh.clear();
         let (latin, cjk, k) = PREF.lock().map(|p| p.clone()).unwrap_or_else(|_| (String::new(), String::new(), 1.0));
         self.pref_k = k;
         self.k = k;
-        self.cjk = [cjk.as_str(), DEFAULT_FONT].into_iter().find(|n| self.has(n)).map(str::to_string);
+        self.cjk = [cjk.as_str(), default_font()].into_iter().find(|n| self.has(n)).map(str::to_string);
         // 英文字型沒指定或這台電腦沒有：跟中文字型一樣
         self.latin = if self.has(&latin) { Some(latin) } else { self.cjk.clone() };
         let db = self.font_system.db();
@@ -328,7 +366,7 @@ impl Text {
 
     /// 字型的顯示名稱。`key` 空字串是預設的中文字型；清單裡沒有的（被移除的字型）原樣回傳
     pub fn family_name(&mut self, key: &str) -> String {
-        let key = if key.is_empty() { DEFAULT_FONT } else { key };
+        let key = if key.is_empty() { default_font() } else { key };
         self.families().iter().find(|f| f.key == key).map_or_else(|| key.to_string(), |f| f.name.clone())
     }
 
@@ -339,7 +377,7 @@ impl Text {
     /// 簡轉繁在這裡做（見 [`crate::zh`]）：量、截、畫都經過這裡，所以量出來的寬度
     /// 就是畫出來的那串字的寬度
     fn shape(&mut self, s: &str, size: f32, line_height: f32, max_w: Option<f32>, weight: u16, fonts: Option<(&str, &str)>) -> Buffer {
-        let zh = self.traditional(s);
+        let zh = self.converted(s);
         let s = zh.as_deref().unwrap_or(s);
         let k = self.k;
         let (latin, cjk) = match fonts {
@@ -370,15 +408,16 @@ impl Text {
         buffer
     }
 
-    /// 這串字要畫成的繁體版本，`None` 是原文照畫
-    fn traditional(&mut self, s: &str) -> Option<String> {
-        if !crate::zh::enabled() || !crate::zh::has_han(s) {
+    /// 這串字要畫成的版本（簡轉繁或繁轉簡），`None` 是原文照畫
+    fn converted(&mut self, s: &str) -> Option<String> {
+        let mode = crate::zh::mode();
+        if mode == crate::zh::Mode::Keep || !crate::zh::has_han(s) {
             return None;
         }
         if let Some(t) = self.zh.get(s) {
             return t.clone();
         }
-        let t = crate::zh::to_trad(s);
+        let t = crate::zh::convert(mode, s);
         self.zh.insert(s.to_string(), t.clone());
         t
     }
@@ -535,7 +574,7 @@ impl Text {
         let k = std::mem::replace(&mut self.k, 1.0);
         let buffer = self.shape(s, size, size * 1.2, None, weight, None);
         self.k = k;
-        let shown = self.traditional(s).unwrap_or_else(|| s.to_string());
+        let shown = self.converted(s).unwrap_or_else(|| s.to_string());
         let mut out = Vec::new();
         for run in buffer.layout_runs() {
             for g in run.glyphs {
@@ -712,7 +751,7 @@ mod tests {
         for f in &list {
             println!("{}\t{}\t{}", if f.cjk { "中" } else { "  " }, f.key, f.name);
         }
-        let Some(jh) = list.iter().find(|f| f.key == super::DEFAULT_FONT) else {
+        let Some(jh) = list.iter().find(|f| f.key == super::default_font()) else {
             return; // 沒裝微軟正黑體的電腦
         };
         assert_eq!(jh.name, "微軟正黑體");
