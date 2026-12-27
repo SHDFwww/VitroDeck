@@ -167,6 +167,32 @@ impl State {
         }
     }
 
+    /// 給畫面看的樣子
+    fn show(&self) -> Option<NowPlaying> {
+        let it = self.item.as_ref()?;
+        Some(NowPlaying {
+            playing: self.playing,
+            id: it.id.clone(),
+            title: it.title.clone(),
+            artist: it.artist.clone(),
+            album: it.album.clone(),
+            album_uri: it.album_uri.clone(),
+            art: Art::Url(it.art.clone()),
+            duration_ms: it.duration_ms,
+            progress_ms: self.pos_now(),
+            device: DEVICE.into(),
+            shuffle: self.shuffle,
+            repeat: self.repeat,
+            smtc_stamp: None,
+            at: Instant::now(),
+            source: "soloist",
+            track_uri: it.uri.clone(),
+            // 音量走 `sync_volume`，不跟著換歌補資料那件工作繞一圈（回來時可能已經舊了）
+            volume: None,
+            supports_volume: true,
+        })
+    }
+
     fn set_status(&mut self, s: &str) {
         // 從「會動」換成「不動」時要先把走到哪裡定下來
         self.pos = Some((self.pos_now(), Instant::now()));
@@ -424,28 +450,17 @@ impl Soloist {
         if !(st.up && st.logged_in && st.active) {
             return None;
         }
-        let it = st.item.as_ref()?;
-        Some(NowPlaying {
-            playing: st.playing,
-            id: it.id.clone(),
-            title: it.title.clone(),
-            artist: it.artist.clone(),
-            album: it.album.clone(),
-            album_uri: it.album_uri.clone(),
-            art: Art::Url(it.art.clone()),
-            duration_ms: it.duration_ms,
-            progress_ms: st.pos_now(),
-            device: DEVICE.into(),
-            shuffle: st.shuffle,
-            repeat: st.repeat,
-            smtc_stamp: None,
-            at: Instant::now(),
-            source: "soloist",
-            track_uri: it.uri.clone(),
-            // 音量走 `sync_volume`，不跟著換歌補資料那件工作繞一圈（回來時可能已經舊了）
-            volume: None,
-            supports_volume: true,
-        })
+        st.show()
+    }
+
+    /// 上次停下來的那首，一律是暫停。別的地方都沒在播時拿來顯示，剛開起來就看得到。
+    /// 它不是播放裝置卻說在播，代表是別的裝置在播，那就不給
+    pub fn last(&self) -> Option<NowPlaying> {
+        let st = lock(&self.inner.st);
+        if !(st.up && st.logged_in) || st.active || st.playing {
+            return None;
+        }
+        st.show()
     }
 
     /// 控制指令。回傳有沒有送出去；它做不到的（從某一首開始播）回 false，改走 Web API
@@ -456,14 +471,16 @@ impl Soloist {
         };
         let i = &self.inner;
         let one = |c: &str| i.command(json!({ "command": c }));
-        let play = || (active || one("activate")) && one("play");
+        // 還不是播放裝置就先接手，不然不知道會播在哪
+        let here = |c: &str| (active || one("activate")) && one(c);
+        let play = || here("play");
         match cmd {
             Cmd::Play => play(),
             Cmd::Pause => one("pause"),
             Cmd::Toggle if playing && active => one("pause"),
             Cmd::Toggle => play(),
-            Cmd::Next => one("skip_next"),
-            Cmd::Prev => one("skip_prev"),
+            Cmd::Next => here("skip_next"),
+            Cmd::Prev => here("skip_prev"),
             Cmd::Seek(ms) => i.command(json!({ "command": "seek", "position_ms": (*ms).max(0) })),
             Cmd::Shuffle(on) => i.command(json!({ "command": "set_shuffle", "enabled": on })),
             Cmd::Repeat(m) => repeat_steps(*m).into_iter().all(|(c, on)| i.command(json!({ "command": c, "enabled": on }))),
@@ -551,10 +568,11 @@ impl Soloist {
         })
     }
 
-    /// 把它的音量寫給畫面看，停下來之後存檔（下次開起來用同樣的音量）。poller 每輪叫
-    pub fn sync_volume(&mut self) {
+    /// 把它的音量寫給畫面看，停下來之後存檔（下次開起來用同樣的音量）。poller 每輪叫，
+    /// `shown` 是畫面上那首由它給（在播，或上次停下來的）
+    pub fn sync_volume(&mut self, shown: bool) {
         let now = lock(&self.inner.st).volume;
-        let (true, Some(v)) = (self.active(), now) else {
+        let (true, Some(v)) = (shown || self.active(), now) else {
             self.vol_shown = None;
             return;
         };

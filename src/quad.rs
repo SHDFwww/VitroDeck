@@ -108,6 +108,15 @@ impl Quad {
         self
     }
 
+    /// 唱盤的唱臂（`arm.wgsl`）。`k` 是一個單位幾像素，`flip` 是 −1 就左右相反，
+    /// `bright` 是金屬調亮多少（0..1，淺色模式用）。
+    /// 陰影的位移照畫面的方向，不跟著轉。
+    pub fn arm(mut self, k: f32, flip: f32, bright: f32) -> Self {
+        self.border[1] = 7.0;
+        self.radius = [k, flip, bright, 0.0];
+        self
+    }
+
     /// 換成三角形。`right` 決定指向哪邊，`round` 是尖角的收斂量。
     ///
     /// 播放鍵這種東西不用字型畫 —— `▶` 在 Windows 會被 Segoe UI Emoji
@@ -232,7 +241,10 @@ impl QuadRenderer {
         // 不貼圖的矩形也要綁一張材質，用 1x1 白點頂著，shader 才不用分支。
         let white = crate::gfx::upload_rgba(gpu, 1, 1, &[255, 255, 255, 255], "white");
 
-        let shader = device.create_shader_module(wgpu::include_wgsl!("quad.wgsl"));
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("quad.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("quad.wgsl"), include_str!("arm.wgsl")).into()),
+        });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[Some(&globals_layout), Some(&tex_layout)],

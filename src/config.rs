@@ -126,6 +126,8 @@ pub struct Config {
     pub start_fullscreen: bool,
     #[serde(serialize_with = "f32_short")]
     pub cover_scale: f32,
+    /// 封面流沒人動一陣子就滑回正在播的那張，換歌時也跟著走。Rust 版才有
+    pub flow_follow: bool,
     pub ktv: bool,
     /// 自架的 LyricsPlus，空字串就只用 LRCLIB
     pub lyricsplus_url: String,
@@ -281,6 +283,7 @@ impl Default for Config {
             screen: None,
             start_fullscreen: false,
             cover_scale: 1.0,
+            flow_follow: true,
             ktv: true,
             lyricsplus_url: String::new(),
             lyrics_traditional: true,

@@ -8,8 +8,8 @@
 //! 目標一跳遠它就自己「抬起 → 擺過去 → 放下」；暫停就原地抬起，唱片慢慢停。
 //!
 //! 座標是封面那格的百分比（邊長 100），跟 Python 版 `style.css` 的
-//! `#np-disc`、`#np-arm` 以及 `index.html` 的 `#arm-shape` 是同一組數字。
-//! 改一邊要改另一邊。
+//! `#np-disc`、`#np-arm` 是同一組數字。磁頭的長相是這邊自己的（`arm.wgsl`），
+//! 只有支點與唱針的位置跟 Python 版一樣。
 
 use std::sync::Arc;
 
@@ -147,8 +147,6 @@ struct Frame {
     /// 繞支點轉幾度（CSS 的 rotate：正值順時針，畫面 y 朝下）
     rot: f32,
     scale: f32,
-    /// 整組平移（影子用），像素
-    off: [f32; 2],
     /// 支點在那格的哪裡（百分比）
     pivot: [f32; 2],
     /// 左右相反（−1）還是原樣（1）
@@ -161,89 +159,26 @@ impl Frame {
         let (dx, dy) = ((p[0] - PX) * self.scale * self.flip, (p[1] - PY) * self.scale);
         let (rx, ry) = (dx * c - dy * s, dx * s + dy * c);
         [
-            self.x + (self.pivot[0] + rx) * self.u + self.off[0],
-            self.y + (self.pivot[1] + ry) * self.u + self.off[1],
+            self.x + (self.pivot[0] + rx) * self.u,
+            self.y + (self.pivot[1] + ry) * self.u,
         ]
     }
 
-    /// 以 `c` 為中心、寬高 `w`×`h`（百分比單位）、自己再轉 `own` 度的矩形。
-    fn rect(&self, c: [f32; 2], w: f32, h: f32, own: f32) -> Quad {
-        let p = self.map(c);
-        let (w, h) = (w * self.u * self.scale, h * self.u * self.scale);
-        Quad::new(p[0] - w * 0.5, p[1] - h * 0.5, w, h).rotate((own * self.flip + self.rot).to_radians())
-    }
-
-    /// 從 `a` 到 `b`、寬 `w` 的圓頭線段 —— SVG 的 `stroke-linecap: round`。
-    fn line(&self, a: [f32; 2], b: [f32; 2], w: f32, own: f32, pivot: [f32; 2]) -> Quad {
-        let (a, b) = (rot_about(a, pivot, own), rot_about(b, pivot, own));
-        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-        let len = dx.hypot(dy);
-        // 讓矩形的長邊（本來朝 +y）對齊 a→b
-        let th = (-dx).atan2(dy).to_degrees();
-        let c = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
-        self.rect(c, w, len + w, th).radius(w * 0.5 * self.u * self.scale)
+    /// 整支唱臂一個矩形，零件都在著色器裡（`arm.wgsl`）。影子跟本體同一份外形，畫在同一個矩形底下。
+    fn quad(&self, off: [f32; 2], blur: f32, shade: f32) -> Quad {
+        let k = self.u * self.scale;
+        let [cx, cy] = self.map([PX, PY + ARM_BOX[2]]);
+        let (w, h) = (ARM_BOX[0] * 2.0 * k, ARM_BOX[1] * 2.0 * k);
+        Quad::new(cx - w * 0.5, cy - h * 0.5, w, h)
+            .arm(k, self.flip, crate::theme::pick([0.0; 4], [1.0; 4])[0])
+            .rotate(self.rot.to_radians())
+            .shadow(off[0], off[1], blur, 0.0, [0.0, 0.0, 0.0, shade])
     }
 }
 
-fn rot_about(p: [f32; 2], o: [f32; 2], deg: f32) -> [f32; 2] {
-    if deg == 0.0 {
-        return p;
-    }
-    let (s, c) = deg.to_radians().sin_cos();
-    let (dx, dy) = (p[0] - o[0], p[1] - o[1]);
-    [o[0] + dx * c - dy * s, o[1] + dx * s + dy * c]
-}
-
-/// 磁頭（`index.html` 的 `#arm-shape`）。`shadow` 的話整組畫成黑色剪影。
-fn arm(quads: &mut QuadRenderer, f: &Frame, shadow: Option<f32>) {
-    // 影子：本體透明、只留模糊的剪影。疊在一起的地方會深一點，看不出來
-    let blur = 3.0 * f.u / 4.0 * if f.flip < 0.0 { BIG_SCALE } else { 1.0 };
-    let paint = |q: Quad, fill: [f32; 4], stroke: Option<(f32, [f32; 4])>| -> Quad {
-        match shadow {
-            Some(a) => q.color([0.0; 4]).shadow(0.0, 0.0, blur, 0.0, [0.0, 0.0, 0.0, a]),
-            None => match stroke {
-                Some((w, c)) => q.color(fill).border(w * f.u * f.scale, c),
-                None => q.color(fill),
-            },
-        }
-    };
-    let k = f.u * f.scale;
-    // 配重
-    quads.push(paint(
-        f.rect([90.0, 3.75], 8.0, 6.5, 0.0).radius(1.6 * k),
-        rgb(0x3a3c43, 1.0),
-        Some((0.4, rgb(0x6b6e76, 1.0))),
-    ));
-    // 臂管：M90 7 V60 Q90 64 88.03 67.22。曲線那段拆成兩截直線就夠了
-    let tube = [[90.0, 7.0], [90.0, 60.0], [89.51, 63.8], [88.03, 67.22]];
-    for (w, c) in [(2.2, rgb(0x5d6068, 1.0)), (1.3, rgb(0xe4e6eb, 1.0))] {
-        for s in tube.windows(2) {
-            quads.push(paint(f.line(s[0], s[1], w, 0.0, [0.0, 0.0]), c, None));
-        }
-    }
-    // 唱頭：整組繞唱針 (90, 76.47) 轉 −12°
-    let tip = [90.0, 76.47];
-    let head = |p: [f32; 2]| rot_about(p, tip, -12.0);
-    quads.push(paint(
-        f.rect(head([90.0, 71.5]), 4.0, 10.6, -12.0).radius(0.8 * k),
-        rgb(0x26272c, 1.0),
-        Some((0.35, rgb(0x7a7d86, 1.0))),
-    ));
-    quads.push(paint(f.line([92.0, 68.4], [95.2, 67.1], 0.8, -12.0, tip), rgb(0xc9ccd3, 1.0), None));
-    quads.push(paint(
-        f.rect(head([90.0, 74.1]), 2.2, 3.4, -12.0).radius(0.3 * k),
-        rgb(0xb8323a, 1.0),
-        None,
-    ));
-    // 支點
-    for (d, c, stroke) in [
-        (12.0, rgb(0x23242a, 1.0), Some((0.4, [1.0, 1.0, 1.0, 0.16]))),
-        (6.2, rgb(0xc4c7ce, 1.0), None),
-        (2.2, rgb(0x3a3c43, 1.0), None),
-    ] {
-        quads.push(paint(f.rect([PX, PY], d, d, 0.0).radius(d * 0.5 * k), c, stroke));
-    }
-}
+/// 唱臂那個矩形：半寬、半高、中心在支點下方多少（單位是封面那格的百分比）。
+/// 最後一個跟 `arm.wgsl` 的 ARM_MID 是同一個數字。
+const ARM_BOX: [f32; 3] = [7.2, 39.6, 28.7];
 
 /// 進場動畫（Python 版 `#now.v-in` 的 disc-grow 與磁頭淡入；離場的淡出）。
 #[derive(Clone, Copy, Debug)]
@@ -295,7 +230,7 @@ pub fn draw(quads: &mut QuadRenderer, v: &Vinyl, x: f32, y: f32, s: f32, art: &A
     quads.push(at(CX, CY, sp).color(rgb(0x7a7d85, 1.0)));
     quads.push(at(CX, CY, sp * 0.5).color(rgb(0x0b0b0e, 1.0)));
 
-    // 磁頭：先影子再本體。抬起時影子拉遠變淡、本體微微放大
+    // 磁頭。抬起時影子拉遠、變淡、變糊，本體微微放大
     let l = v.lift.clamp(0.0, 1.0);
     let mix = |a: f32, b: f32| a + (b - a) * l;
     // 兩支的唱針在同一個半徑上，進度、換歌時擺動、暫停抬起都跟左欄那支一樣
@@ -306,19 +241,9 @@ pub fn draw(quads: &mut QuadRenderer, v: &Vinyl, x: f32, y: f32, s: f32, art: &A
             continue;
         }
         quads.set_fx(fx.arm_alpha * fx.alpha * a, 0.0);
-        let sh = Frame {
-            x,
-            y,
-            u,
-            rot,
-            scale: mix(1.0, 1.01) * size,
-            off: [mix(0.7, 2.2) * u * size, mix(1.1, 3.4) * u * size],
-            pivot,
-            flip,
-        };
-        arm(quads, &sh, Some(mix(0.55, 0.32)));
-        let body = Frame { x, y, u, rot, scale: mix(1.0, 1.018) * size, off: [0.0, 0.0], pivot, flip };
-        arm(quads, &body, None);
+        let f = Frame { x, y, u, rot, scale: mix(1.0, 1.018) * size, pivot, flip };
+        let su = u * size;
+        quads.push(f.quad([mix(0.7, 2.2) * su, mix(1.1, 3.4) * su], mix(0.8, 1.5) * su, mix(0.6, 0.38)));
     }
     quads.set_fx(1.0, 0.0);
 }
@@ -340,7 +265,7 @@ mod tests {
     #[test]
     fn 唱針真的落在算出來的半徑上() {
         for r in [R_OUTER, R_INNER] {
-            let f = Frame { x: 0.0, y: 0.0, u: 1.0, rot: arm_for(r), scale: 1.0, off: [0.0, 0.0], pivot: [PX, PY], flip: 1.0 };
+            let f = Frame { x: 0.0, y: 0.0, u: 1.0, rot: arm_for(r), scale: 1.0, pivot: [PX, PY], flip: 1.0 };
             let tip = f.map([PX, PY + dist()]);
             let got = (tip[0] - CX).hypot(tip[1] - CY);
             assert!((got - r).abs() < 0.01, "要 {r} 得到 {got}");
@@ -353,7 +278,7 @@ mod tests {
         for i in 0..=20 {
             let r = R_OUTER + (R_INNER - R_OUTER) * i as f32 / 20.0;
             assert!((radius_at(arm_for(r)) - r).abs() < 0.01);
-            let f = Frame { x: 0.0, y: 0.0, u: 1.0, rot: big_arm_for(r), scale: BIG_SCALE, off: [0.0, 0.0], pivot: [BIG_PX, BIG_PY], flip: -1.0 };
+            let f = Frame { x: 0.0, y: 0.0, u: 1.0, rot: big_arm_for(r), scale: BIG_SCALE, pivot: [BIG_PX, BIG_PY], flip: -1.0 };
             let tip = f.map([PX, PY + dist()]);
             assert!(((tip[0] - CX).hypot(tip[1] - CY) - r).abs() < 0.01, "半徑 {r} 對不上");
             assert!(tip[0] < CX && tip[0] > CX - R, "唱針要在看得到的左半邊");

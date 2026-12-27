@@ -348,6 +348,14 @@ impl Page<'_, '_> {
             Tab::Search => (&FOUND, hub.found),
         };
         let ch = 28.0 * self.k.min(1.3);
+        if hub.on_past() {
+            // 還沒有結果可以分種類，那一排換成標題與全部清除
+            let label = tr("全部清除");
+            let w = widgets::button_width(self.text, label);
+            self.button(Rect::new(right - w, top, w, ch), label, Kind::Normal, H::Wipe);
+            self.line(tr("最近搜尋"), r.x + 2.0, top + ch * 0.5, ty::CAPTION, right - w - r.x - 12.0, theme::ink(0.5), 600, None);
+            return (Some(caret), top + ch + 10.0);
+        }
         let mut x = r.x;
         for (i, (_, label)) in chips.iter().enumerate() {
             let label = tr(label);
@@ -470,7 +478,7 @@ impl Page<'_, '_> {
                 self.line(s, r.x + 10.0, r.y + r.h - 13.0 * k, ty::CAPTION, r.w - 20.0, theme::ink(0.5), 600, Some(clip));
                 return;
             }
-            Row::New => None,
+            Row::New | Row::Past(_) => None,
             Row::Item(a) | Row::Next { item: a, .. } => Some(a),
         };
         let hot = matches!(
@@ -482,6 +490,14 @@ impl Page<'_, '_> {
             self.quads.push(Quad::new(r.x, r.y + 1.0, r.w, r.h - 2.0).radius(theme::radius::ROW).color(c));
         }
         self.hit(*r, H::Row(i));
+        if let Row::Past(q) = row {
+            let b = Rect::new(r.x + r.w - 12.0 - BTN, r.cy() - BTN * 0.5, BTN, BTN);
+            if hot || keyed {
+                self.icon(b, Svg::Close, false, H::Remove(i));
+            }
+            self.line(q, r.x + 10.0, r.cy(), ty::BODY, b.x - r.x - 18.0, theme::ink(0.95), 500, Some(clip));
+            return;
+        }
 
         let side = self.side;
         let editable = !side && hub.editable();
@@ -700,6 +716,10 @@ pub fn demo(what: &str, covers: &[String]) -> Hub {
     match what {
         "queue" => {}
         "blank" => h.tab = Tab::Search,
+        "past" => {
+            h.tab = Tab::Search;
+            h.demo_past(&["周杰倫", "YOASOBI", "Hurry Up, We're Dreaming", "告五人 運氣來得若有似無", "lo-fi beats"]);
+        }
         "search" | "both" => {
             h.tab = Tab::Search;
             h.input.text = "周杰倫".into();

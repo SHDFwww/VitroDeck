@@ -5,6 +5,7 @@
 //! 由主程式拿去做。網路在自己的一條執行緒上，第一次打開面板才開；設定關著時這個模組什麼都不做。
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 use winit::keyboard::{Key, NamedKey};
 
 use crate::catalog::{Found, Kind, Page};
+use crate::config;
 use crate::i18n::{tk, tr, trf};
 use crate::player::{Cmd, Queue, Source};
 use crate::search::Input;
@@ -39,11 +41,15 @@ const CONFIRM_FOR: Duration = Duration::from_secs(4);
 const HOME_TTL: Duration = Duration::from_secs(600);
 /// 記住幾次搜尋的結果
 const KEEP_FOUND: usize = 20;
+/// 最近搜尋留幾筆
+const KEEP_PAST: usize = 10;
 /// 離底多少列就先拿下一頁
 const AHEAD: usize = 8;
 
 pub const ROW: f32 = 56.0;
 pub const HEAD: f32 = 36.0;
+/// 最近搜尋只有一行字，矮一點
+const PAST: f32 = 44.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
@@ -83,6 +89,8 @@ pub enum Root {
     Lists,
     All,
     Found(Kind),
+    /// 最近搜尋：搜尋頁的框是空的時候
+    Past,
     Queue,
 }
 
@@ -102,7 +110,7 @@ pub enum H {
     Queue(usize),
     /// 加入清單
     Add(usize),
-    /// 從這張清單拿掉
+    /// 從這張清單拿掉；最近搜尋是刪掉那筆
     Remove(usize),
     /// 列前面的把手：拖著改順序
     Grip(usize),
@@ -119,6 +127,8 @@ pub enum H {
     Retry,
     /// 取好名字了
     Done,
+    /// 最近搜尋全部清除
+    Wipe,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -129,6 +139,8 @@ pub enum Row {
     Next { item: Album, uid: String },
     /// 「新增清單」
     New,
+    /// 搜尋過的字
+    Past(String),
 }
 
 impl Row {
@@ -140,7 +152,11 @@ impl Row {
     }
 
     fn h(&self) -> f32 {
-        if matches!(self, Row::Head(_)) { HEAD } else { ROW }
+        match self {
+            Row::Head(_) => HEAD,
+            Row::Past(_) => PAST,
+            _ => ROW,
+        }
     }
 }
 
@@ -324,12 +340,24 @@ pub struct Hub {
     /// 上次送出去找的
     query: String,
     cache: VecDeque<(String, Found)>,
+    /// 搜尋過的字，新的在前。存在 `past_file`，`None` 就不存（測試、截圖）
+    past: Vec<String>,
+    past_file: Option<PathBuf>,
     still: Option<Instant>,
     refresh: Option<Instant>,
     queue_rev: u64,
 }
 
 impl Hub {
+    /// `past_file`：最近搜尋存在哪
+    pub fn new(past_file: PathBuf) -> Self {
+        let mut past: Vec<String> = config::read_json(&past_file);
+        past.truncate(KEEP_PAST);
+        let mut h = Self { past, past_file: Some(past_file), ..Default::default() };
+        h.fill_past();
+        h
+    }
+
     // ---------------------------------------------------------------- 開關
 
     pub fn show(&mut self, tab: Option<Tab>, sp: &Spotify, library: &[Album]) {
@@ -377,6 +405,7 @@ impl Hub {
         self.asked.clear();
         self.cache.clear();
         self.query.clear();
+        self.fill_past();
         // 待播的也清掉了，下一幀重填
         self.queue_rev = u64::MAX;
     }
@@ -414,6 +443,7 @@ impl Hub {
     pub fn root(&self) -> Root {
         match self.tab {
             Tab::Home => HOME[self.home].0,
+            Tab::Search if !self.past.is_empty() && self.input.text.is_empty() && !self.input.composing() => Root::Past,
             Tab::Search => FOUND[self.found].0,
         }
     }
@@ -428,6 +458,11 @@ impl Hub {
 
     pub fn side_list(&self) -> Option<&List> {
         self.roots.get(&Root::Queue)
+    }
+
+    /// 現在看的是最近搜尋
+    pub fn on_past(&self) -> bool {
+        self.stack.is_empty() && self.root() == Root::Past
     }
 
     fn list_mut(&mut self) -> Option<&mut List> {
@@ -506,7 +541,7 @@ impl Hub {
             Root::TopTracks => Ask::TopTracks(ticket, offset),
             Root::TopArtists => Ask::TopArtists(ticket, offset),
             Root::Found(k) => Ask::Search { ticket, q: self.query.clone(), kinds: vec![k], offset },
-            Root::All | Root::Lists | Root::Queue => return,
+            Root::All | Root::Lists | Root::Past | Root::Queue => return,
         };
         self.send(ask);
     }
@@ -613,8 +648,75 @@ impl Hub {
         }
         self.picked = false;
         self.tab = Tab::Search;
+        self.remember();
         self.run_search();
         self.entered();
+    }
+
+    // ---------------------------------------------------------------- 最近搜尋
+
+    /// 框裡的字記到最前面。只差大小寫的算同一筆
+    fn remember(&mut self) {
+        let q = self.input.text.trim().to_string();
+        if self.past.first() == Some(&q) {
+            return;
+        }
+        let same = q.to_lowercase();
+        self.past.retain(|p| p.to_lowercase() != same);
+        self.past.insert(0, q);
+        self.past.truncate(KEEP_PAST);
+        self.save_past();
+    }
+
+    fn save_past(&mut self) {
+        if let Some(p) = &self.past_file
+            && let Err(e) = config::write_json(p, &self.past)
+        {
+            crate::warn!("最近搜尋存不起來：{e}");
+        }
+        self.fill_past();
+    }
+
+    fn fill_past(&mut self) {
+        let rows = self.past.iter().cloned().map(Row::Past).collect();
+        self.roots.entry(Root::Past).or_default().put(rows);
+    }
+
+    fn forget_past(&mut self, i: usize) {
+        if i >= self.past.len() {
+            return;
+        }
+        let q = self.past.remove(i);
+        self.cache.retain(|(k, _)| *k != q);
+        let old = self.roots.remove(&Root::Past).unwrap_or_default();
+        self.save_past();
+        if let Some(l) = self.roots.get_mut(&Root::Past) {
+            // 停在原處，才能接著刪下一筆
+            (l.scroll, l.to, l.keyed) = (old.scroll, old.to, old.keyed);
+            l.at = old.at.min(l.rows.len().saturating_sub(1));
+        }
+        if self.past.is_empty() || q == self.query {
+            self.drop_found();
+        }
+    }
+
+    /// 最近搜尋全部清除，檔案也刪掉
+    pub fn wipe_past(&mut self) {
+        self.past.clear();
+        self.cache.clear();
+        if let Some(p) = &self.past_file {
+            let _ = std::fs::remove_file(p);
+        }
+        self.fill_past();
+        self.drop_found();
+    }
+
+    /// 上次找到的也不留，不然紀錄清掉後又冒出來
+    fn drop_found(&mut self) {
+        self.query.clear();
+        for (r, _) in FOUND {
+            self.roots.remove(&r);
+        }
     }
 
     /// 框裡的字還沒送出去找
@@ -682,6 +784,10 @@ impl Hub {
         if l.loading && l.rows.is_empty() || (self.stack.is_empty() && self.tab == Tab::Search && l.loading) {
             return;
         }
+        // 框是空的按 Enter，沒選就不要自己挑一筆去找
+        if self.on_past() && !l.keyed {
+            return;
+        }
         let at = l.at;
         self.act(if queue { H::Queue(at) } else { H::Row(at) });
     }
@@ -733,7 +839,7 @@ impl Hub {
                     None => self.back(),
                 }
             }
-            Key::Named(NamedKey::Delete) if self.editable() => {
+            Key::Named(NamedKey::Delete) if self.editable() || self.on_past() => {
                 if let Some(at) = self.list().filter(|l| l.keyed).map(|l| l.at) {
                     self.act(H::Remove(at));
                 }
@@ -873,7 +979,9 @@ impl Hub {
                     self.pick_list(song);
                 }
             }
+            H::Remove(i) if self.on_past() => self.forget_past(i),
             H::Remove(i) => self.remove(i),
+            H::Wipe => self.wipe_past(),
             H::Grip(i) => self.drag = Some(Drag { from: i, to: i, y: 0.0 }),
             H::Artist(i) => {
                 if let Some(a) = self.item(i) {
@@ -923,6 +1031,7 @@ impl Hub {
         match row {
             // `Next` 只在待播清單裡，那邊是 `act_side`
             Row::Head(_) | Row::Next { .. } => {}
+            Row::Past(q) => self.search_for(&q),
             Row::New => {
                 self.stack.push(Sub::Name { why: Naming::New(pick), input: Input::default() });
                 self.picked = false;
@@ -1438,6 +1547,11 @@ impl Hub {
         self.roots.entry(root).or_default().put(rows);
     }
 
+    pub fn demo_past(&mut self, past: &[&str]) {
+        self.past = past.iter().map(|s| s.to_string()).collect();
+        self.fill_past();
+    }
+
     pub fn demo_searched(&mut self) {
         self.query = self.input.text.clone();
     }
@@ -1687,16 +1801,70 @@ mod tests {
         until(&mut h, &sp, "結果", |h| h.list().is_some_and(|l| !l.rows.is_empty()));
         assert_eq!(names(&h), ["-", "x"]);
         assert_eq!(f.reqs("GET /search").len(), 1);
-        // 清空：結果留著，空的不會送出去
+        // 清空：換成最近搜尋，空的不會送出去；結果還留著，打字就回來
         h.act(H::Clear);
         h.act(H::Search);
-        assert!(h.input.text.is_empty());
+        assert!(h.input.text.is_empty() && h.on_past());
+        h.type_str("d");
         assert_eq!(names(&h), ["-", "x"]);
         // 找過的不用再問
         h.search_for("d");
         h.search_for("abc");
         assert_eq!(names(&h), ["-", "x"]);
         wait("只多問了 d", || f.reqs("GET /search").len() == 2);
+    }
+
+    fn past(h: &Hub) -> Vec<String> {
+        let l = h.list().unwrap();
+        l.rows.iter().map(|r| if let Row::Past(q) = r { q.clone() } else { "?".into() }).collect()
+    }
+
+    #[test]
+    fn 最近搜尋_新的在前_存得住_刪得掉() {
+        let (f, sp, mut h) = opened(|w, _| match w {
+            "GET /search" => ok(json!({ "tracks": { "total": 1, "items": [song("x")] } })),
+            _ => ok(json!({ "id": "me" })),
+        });
+        let file = f.paths.cache.join("searches.json");
+        h.past_file = Some(file.clone());
+        h.show(Some(Tab::Search), &sp, &[]);
+        assert!(!h.on_past(), "還沒找過就是空的一頁");
+        for q in ["a", "Bee", "c", " bee ", "c"] {
+            h.search_for(q);
+        }
+        assert!(!h.on_past(), "框裡有字就看結果");
+        until(&mut h, &sp, "結果", |h| h.list().is_some_and(|l| !l.loading && !l.rows.is_empty()));
+        h.act(H::Clear);
+        assert_eq!(past(&h), ["c", "bee", "a"]);
+        // 重開程式還在，換帳號也在
+        let mut h = Hub { view: 400.0, ..Hub::new(file.clone()) };
+        h.show(Some(Tab::Search), &sp, &[]);
+        assert_eq!(past(&h), ["c", "bee", "a"]);
+        // 沒選就按 Enter 不會自己挑一筆；選了才找
+        h.key(&Key::Named(NamedKey::Enter), false, false);
+        assert!(h.input.text.is_empty());
+        h.act(H::Row(2));
+        assert_eq!((h.input.text.as_str(), h.searched(), h.on_past()), ("a", true, false));
+        h.act(H::Clear);
+        assert_eq!(past(&h), ["a", "c", "bee"]);
+        // 鍵盤：↓ 亮出來、Delete 刪掉，停在原處
+        h.key(&Key::Named(NamedKey::ArrowDown), false, false);
+        h.key(&Key::Named(NamedKey::ArrowDown), false, false);
+        h.key(&Key::Named(NamedKey::Delete), false, false);
+        assert_eq!(past(&h), ["a", "bee"]);
+        assert_eq!(h.list().map(|l| (l.at, l.keyed)), Some((1, true)));
+        assert_eq!(config::read_json::<Vec<String>>(&file), ["a", "bee"]);
+        // 刪掉剛剛找的那筆，它的結果也不留
+        h.act(H::Remove(0));
+        assert!(!h.searched());
+        for i in 0..KEEP_PAST + 3 {
+            h.search_for(&format!("q{i}"));
+        }
+        h.act(H::Clear);
+        assert_eq!((past(&h).len(), past(&h)[0].as_str()), (KEEP_PAST, "q12"));
+        h.act(H::Wipe);
+        assert!(!h.on_past() && !h.searched() && h.list().is_none_or(|l| l.rows.is_empty()));
+        assert!(!file.exists());
     }
 
     #[test]

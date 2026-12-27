@@ -45,6 +45,10 @@ impl Soloist {
         match *self {}
     }
 
+    pub fn last(&self) -> Option<NowPlaying> {
+        match *self {}
+    }
+
     pub fn control(&self, _: &Cmd) -> bool {
         match *self {}
     }
@@ -65,7 +69,7 @@ impl Soloist {
         match *self {}
     }
 
-    pub fn sync_volume(&mut self) {
+    pub fn sync_volume(&mut self, _: bool) {
         match *self {}
     }
 }

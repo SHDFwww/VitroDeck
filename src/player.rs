@@ -16,6 +16,8 @@
 //! SMTC 是本機的、免費的、一次 0.3 毫秒，所以可以打很密。
 
 use crate::i18n::{tr, trf};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -46,6 +48,11 @@ const LIBRARY_EVERY: Duration = Duration::from_secs(6 * 3600);
 const QUEUE_SETTLE: Duration = Duration::from_millis(900);
 /// 換歌後停留多久才去問曲目 URI／愛心／音量。連續切歌時只有最後停下來的那首會發請求。
 const META_SETTLE: Duration = Duration::from_millis(1500);
+/// 剛開起來先顯示存著的那首，等內建播放接上（平常約一秒）。等這麼久還沒有就收掉
+const SAVED_FOR: Duration = Duration::from_secs(8);
+/// 存著的那首的 `NowPlaying::source`
+pub const SAVED: &str = "saved";
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Art {
     Url(String),
@@ -72,7 +79,7 @@ pub struct NowPlaying {
     pub smtc_stamp: Option<(i64, i64, i64)>,
     /// 讀到這筆狀態的本機時刻，畫面端拿它內插播放位置。
     pub at: Instant,
-    /// smtc / soloist / web
+    /// smtc / soloist / web / saved（[`SAVED`]）
     pub source: &'static str,
     /// 曲目的 Spotify URI。SMTC 不給，換歌時另外問（見 [`TrackMeta`]）
     pub track_uri: String,
@@ -86,6 +93,81 @@ impl NowPlaying {
     pub fn local(&self) -> bool {
         self.source != "web"
     }
+}
+
+/// 上次播放的那首存在本機的樣子
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Last {
+    id: String,
+    title: String,
+    artist: String,
+    album: String,
+    album_uri: String,
+    art: String,
+    track_uri: String,
+    duration_ms: i64,
+    progress_ms: i64,
+    shuffle: bool,
+    repeat: String,
+}
+
+fn last_file(paths: &Paths) -> PathBuf {
+    paths.cache.join("last_played.json")
+}
+
+/// 記下這首，下次開起來第一個畫面就停在它的專輯。還沒對到 Spotify 專輯的不記
+pub fn save_last(paths: &Paths, n: &NowPlaying) {
+    let Art::Url(art) = &n.art else { return };
+    if n.source == SAVED || !n.album_uri.starts_with("spotify:album:") {
+        return;
+    }
+    let gone = if n.playing { n.at.elapsed().as_millis() as i64 } else { 0 };
+    let l = Last {
+        id: n.id.clone(),
+        title: n.title.clone(),
+        artist: n.artist.clone(),
+        album: n.album.clone(),
+        album_uri: n.album_uri.clone(),
+        art: art.clone(),
+        track_uri: n.track_uri.clone(),
+        duration_ms: n.duration_ms,
+        progress_ms: (n.progress_ms + gone).min(n.duration_ms.max(0)),
+        shuffle: n.shuffle,
+        repeat: n.repeat.as_str().into(),
+    };
+    let _ = config::write_json(&last_file(paths), &l);
+}
+
+fn load_last(paths: &Paths) -> Option<NowPlaying> {
+    let l: Last = config::read_json(&last_file(paths));
+    if l.id.is_empty() || l.album_uri.is_empty() {
+        return None;
+    }
+    Some(NowPlaying {
+        playing: false,
+        id: l.id,
+        title: l.title,
+        artist: l.artist,
+        album: l.album,
+        album_uri: l.album_uri,
+        art: Art::Url(l.art),
+        duration_ms: l.duration_ms,
+        progress_ms: l.progress_ms,
+        device: String::new(),
+        shuffle: l.shuffle,
+        repeat: match l.repeat.as_str() {
+            "track" => Repeat::Track,
+            "context" => Repeat::Context,
+            _ => Repeat::Off,
+        },
+        smtc_stamp: None,
+        at: Instant::now(),
+        source: SAVED,
+        track_uri: l.track_uri,
+        volume: None,
+        supports_volume: true,
+    })
 }
 
 /// 換歌時補的資料：曲目 URI、有沒有收藏。愛心靠它，拿到之前愛心是灰的，免得收藏到別首。
@@ -306,6 +388,10 @@ pub struct Handle {
 
 pub fn spawn(cfg: Config, paths: Paths) -> Handle {
     let shared = Arc::new(Shared::default());
+    // 開執行緒之前就放好，第一個畫面才有
+    if cfg.builtin_player && !cfg!(target_os = "android") {
+        *lock(&shared.now) = load_last(&paths);
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     let (out, back) = (shared.clone(), tx.clone());
     let sp_out = Arc::<OnceLock<Spotify>>::default();
@@ -376,6 +462,15 @@ fn run(
     let mut woke: Option<Cmd> = None;
     // 上一輪是內建播放在播
     let mut was_solo = false;
+    // 畫面上是內建播放上次停下來的那首（哪裡都沒在播）
+    let mut idle = false;
+    // 遠端本來在播，但最近一次沒問到：不知道停了沒，先別拿停下來的那首出來
+    let mut lost = false;
+    // 上次播放的那首（`spawn` 放的），內建播放接上之前先用它；這段時間按了播放就記著，接上再播
+    let mut saved = lock(&shared.now).clone().map(|n| (n, Instant::now() + SAVED_FOR));
+    let mut play_soon = false;
+    // 存過的是哪首、在不在播
+    let mut kept = (String::new(), false);
     // 有人在看待播清單、什麼時候該重問
     let mut want_queue = false;
     let mut queue_due: Option<Instant> = None;
@@ -452,12 +547,12 @@ fn run(
                 // 音量與愛心也排在那邊：要跟「問目前的音量／愛心」照先後做，不然會被舊的答案蓋掉
                 // 內建播放在播時兩樣都直接問它，不用網路
                 Cmd::SetVolume(v) => {
-                    if !solo.as_mut().filter(|s| s.active()).is_some_and(|s| s.set_volume(v)) {
+                    if !solo.as_mut().filter(|s| idle || s.active()).is_some_and(|s| s.set_volume(v)) {
                         jobs.send(Task::SetVolume(v));
                     }
                 }
                 Cmd::SyncVolume => {
-                    if !solo.as_ref().is_some_and(|s| s.active()) {
+                    if !solo.as_ref().is_some_and(|s| idle || s.active()) {
                         jobs.send(Task::SyncVolume);
                     }
                 }
@@ -477,6 +572,8 @@ fn run(
                     }
                 }
                 Cmd::Nudge => {}
+                Cmd::Play if saved.is_some() => play_soon = true,
+                Cmd::Toggle if saved.is_some() => play_soon = !play_soon,
                 Cmd::SetLiked { uri, on } => jobs.send(Task::SetLiked { uri, on }),
                 Cmd::Logout => {
                     let _gate = jobs.logout();
@@ -487,7 +584,8 @@ fn run(
                 Cmd::Disconnect => {
                     // 刪完之前都握著，還在路上的收藏與曲目才不會寫回來
                     let _gate = jobs.logout();
-                    for p in [&paths.albums, &paths.playlists, &paths.resolved, &paths.tracks] {
+                    saved = None;
+                    for p in [&paths.albums, &paths.playlists, &paths.resolved, &paths.tracks, &last_file(&paths)] {
                         let _ = std::fs::remove_file(p);
                     }
                     // 歌詞快取是一首一個 json、封面快取一張一個檔，逐一刪；資料夾本身留著
@@ -528,9 +626,6 @@ fn run(
 
         // ---- 讀狀態 ----
         let mut ask = None;
-        if let Some(s) = solo.as_mut() {
-            s.sync_volume();
-        }
         // 內建播放先看：Spotify 也開著的話，它的 SMTC 會跟著顯示這邊在播的歌
         let mut np = solo.as_ref().and_then(|s| s.now());
         let is_solo = np.is_some();
@@ -548,15 +643,17 @@ fn run(
         // Android 的媒體工作階段沒有隨機與重複：第一次讀到本機播放時用 Web API 問一次
         #[cfg(target_os = "android")]
         if np.is_some() && smtc::needs_seed() {
-            let w = from_web(&sp, &shared);
+            let w = from_web(&sp, &shared).unwrap_or(None);
             smtc::seed(w.as_ref().map(|w| (w.shuffle, w.repeat)));
             if let (Some(t), Some(w)) = (np.as_mut(), w.as_ref()) {
                 t.shuffle = w.shuffle;
                 t.repeat = w.repeat;
             }
         }
+        idle = false;
         if np.is_some() {
             web_last = None;
+            lost = false;
         } else {
             // 沿用的快照照時間推進；推到曲末代表遠端換歌了，提早問一次
             if let Some(t) = web_last.as_mut().filter(|t| t.playing) {
@@ -569,12 +666,24 @@ fn run(
                 }
             }
             if Instant::now() >= web_next {
-                web_last = from_web(&sp, &shared);
+                let was = lost || web_last.as_ref().is_some_and(|t| t.playing);
+                (web_last, lost) = from_web(&sp, &shared).map_or((None, was), |w| (w, false));
                 // 沒有本機 session 時才會走到這，那通常代表在手機上播，
                 // 拉長間隔省配額。
                 web_next = Instant::now() + if visible { WEB_IDLE } else { WEB_HIDDEN };
             }
             np = web_last.clone();
+            if np.is_none() && !lost {
+                let old = saved.as_ref().filter(|s| Instant::now() < s.1).map(|s| s.0.clone());
+                np = solo.as_ref().and_then(|s| s.last().or(old));
+                idle = np.is_some();
+            }
+        }
+        if np.as_ref().is_none_or(|t| t.source != SAVED) {
+            saved = None;
+            if std::mem::take(&mut play_soon) && np.as_ref().is_none_or(|t| !t.playing) {
+                apply_control(&smtc, &solo, &sp, Cmd::Play, &shared);
+            }
         }
         let lead_ms = np.as_mut().map_or(0, |t| {
             // 這個修正是跟自動對齊一起來的，對齊關著時位置照 Spotify 給的，跟沒有這個功能時一樣
@@ -614,7 +723,14 @@ fn run(
         }
         *lock(&shared.now) = np.clone();
         if let Some(s) = solo.as_mut() {
+            s.sync_volume(idle);
             s.sync_keys(np.as_ref());
+            if let Some(t) = np.as_ref().filter(|t| t.source != SAVED && (kept.0 != t.id || kept.1 != t.playing)) {
+                kept = (t.id.clone(), t.playing);
+                if sp.logged_in() {
+                    save_last(&paths, t);
+                }
+            }
         }
         // 等 `now` 換好才送：那邊會看它還是不是這張專輯
         if let Some(q) = ask {
@@ -689,7 +805,7 @@ fn run(
 
         // ---- 決定睡多久 ----
         let mut wait = if smtc.is_some() { SMTC_TICK } else { WEB_IDLE };
-        if np.as_ref().is_none_or(|t| t.source == "web") {
+        if idle || np.as_ref().is_none_or(|t| t.source == "web") {
             wait = wait.min(web_next.saturating_duration_since(Instant::now()) + Duration::from_millis(20));
         }
         let until = sp.rate_limited_until();
@@ -763,19 +879,15 @@ fn from_smtc(
     })
 }
 
-fn from_web(sp: &Spotify, shared: &Arc<Shared>) -> Option<NowPlaying> {
-    let st = match sp.get("/me/player", &[]) {
-        Ok(v) => v?,
-        Err(ApiError::NotAuthed) => {
+/// 哪裡都沒在播是 `Ok(None)`，沒問到是 `Err`
+fn from_web(sp: &Spotify, shared: &Arc<Shared>) -> Result<Option<NowPlaying>, ApiError> {
+    let got = sp.get("/me/player", &[]).inspect_err(|e| {
+        if matches!(e, ApiError::NotAuthed) {
             shared.authed.store(false, Ordering::Relaxed);
-            return None;
         }
-        Err(_) => return None,
-    };
+    })?;
+    let Some(st) = got.filter(|v| !v["item"].is_null()) else { return Ok(None) };
     let it = &st["item"];
-    if it.is_null() {
-        return None;
-    }
     let album = &it["album"];
     let art = album["images"]
         .as_array()
@@ -791,7 +903,7 @@ fn from_web(sp: &Spotify, shared: &Arc<Shared>) -> Option<NowPlaying> {
         .unwrap_or_default();
     let title = it["name"].as_str().unwrap_or("").to_string();
     let album_name = album["name"].as_str().unwrap_or("").to_string();
-    Some(NowPlaying {
+    Ok(Some(NowPlaying {
         playing: st["is_playing"].as_bool().unwrap_or(false),
         // Web API 有真的 track id，但歌詞快取要跟 SMTC 那條路共用同一把鑰匙，
         // 所以一樣用雜湊算。不然同一首歌會被抓兩次、存成兩份。
@@ -816,7 +928,7 @@ fn from_web(sp: &Spotify, shared: &Arc<Shared>) -> Option<NowPlaying> {
         track_uri: it["uri"].as_str().unwrap_or("").to_string(),
         volume: st["device"]["volume_percent"].as_u64().map(|v| v.min(100) as u8),
         supports_volume: st["device"]["supports_volume"].as_bool().unwrap_or(true),
-    })
+    }))
 }
 
 /// 抓歌詞的執行緒。只處理最新的那首 —— 連按下一首的時候，
@@ -1199,6 +1311,126 @@ mod tests {
         assert!(f.reqs("PUT /me/player/play").is_empty(), "還沒變成播放裝置就送了");
         solo.say(json!({ "type": "device_changed", "is_active": true }));
         wait("從第三首", || !f.reqs("PUT /me/player/play").is_empty());
+        let _ = h.tx.send(Cmd::Quit);
+    }
+
+    /// 不是播放裝置時送來的，上次停下來的那首
+    fn stopped(n: u32, pos: i64) -> serde_json::Value {
+        let mut v = playing(n, "paused", pos);
+        v["is_active"] = false.into();
+        v
+    }
+
+    #[test]
+    fn 剛開起來就顯示上次停下來的那首_不會自己播() {
+        let f = Fake::new(|w, _| if w == "GET /me/library/contains" { ok(json!([true])) } else { status(204) });
+        let solo = FakeSolo::new(vec![solo_auth(false), stopped(1, 7000)]);
+        let h = poller_solo(&f, &solo);
+        wait("上次那首", || now_is(&h, "歌1", "soloist"));
+        {
+            let n = lock(&h.shared.now).clone().unwrap();
+            assert!(!n.playing && n.progress_ms == 7000 && n.album_uri == "spotify:album:a", "{n:?}");
+        }
+        wait("音量", || lock(&h.shared.volume).vol == Some(55));
+        wait("愛心", || lock(&h.shared.meta).liked == Some(true));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(solo.got().is_empty(), "沒按就不能送任何指令：{:?}", solo.names());
+        // 跳轉與音量不用接手；上下首與播放要先接手
+        for c in [Cmd::Seek(9000), Cmd::SetVolume(20), Cmd::SyncVolume, Cmd::Next, Cmd::Toggle] {
+            h.tx.send(c).unwrap();
+        }
+        wait("指令", || solo.got().len() == 6);
+        assert_eq!(solo.names(), ["seek", "set_volume", "activate", "skip_next", "activate", "play"]);
+        solo.say(playing(1, "playing", 9000));
+        wait("播起來", || lock(&h.shared.now).as_ref().is_some_and(|n| n.playing));
+        assert!(lock(&f.log).iter().all(|r| r.what.starts_with("GET")), "都不該走 Web API");
+        let _ = h.tx.send(Cmd::Quit);
+    }
+
+    /// 存著一首、內建播放還沒登入的 poller
+    fn poller_saved(f: &Fake, solo: &FakeSolo) -> Handle {
+        let shared = Arc::new(Shared::default());
+        *lock(&shared.now) = load_last(&f.paths);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = crate::soloist::tests::open(solo, &f.paths.cache, shared.clone(), tx.clone());
+        let (sp, paths, out, back) = (f.spotify(3600.0), f.paths.clone(), shared.clone(), tx.clone());
+        std::thread::spawn(move || run(Config::default(), paths, out, (rx, back), (None, Some(s)), sp, std::sync::mpsc::channel().0));
+        Handle { shared, tx, sp: Default::default() }
+    }
+
+    #[test]
+    fn 上次播放的存在本機_接上之前先顯示() {
+        let f = Fake::new(|_, _| status(204));
+        // 播過一首就會存
+        let solo = FakeSolo::new(vec![solo_auth(true), playing(1, "paused", 7000)]);
+        let h = poller_solo(&f, &solo);
+        wait("存檔", || load_last(&f.paths).is_some());
+        let _ = h.tx.send(Cmd::Quit);
+        let l = load_last(&f.paths).unwrap();
+        assert_eq!((l.title.as_str(), l.album_uri.as_str(), l.progress_ms, l.playing, l.source), ("歌1", "spotify:album:a", 7000, false, SAVED));
+        assert!(l.shuffle && l.repeat == Repeat::Context && l.art == Art::Url("L".into()));
+
+        // 重開：還沒登入前就有，不送指令
+        let solo = FakeSolo::new(vec![json!({ "type": "auth_state", "logged_in": false, "is_active": false })]);
+        let h = poller_saved(&f, &solo);
+        wait("問過 Web API", || !f.reqs("GET /me/player").is_empty());
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(now_is(&h, "歌1", SAVED) && solo.got().is_empty());
+        // 這時按播放：先記著，接上才播
+        h.tx.send(Cmd::Toggle).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(solo.got().is_empty() && f.reqs("PUT /me/player/play").is_empty());
+        solo.say(stopped(1, 7000));
+        wait("接上就播", || solo.names() == ["activate", "play"]);
+        wait("換成真的", || now_is(&h, "歌1", "soloist"));
+        // 接上後按的就照平常走
+        h.tx.send(Cmd::Next).unwrap();
+        wait("下一首", || solo.names().last().is_some_and(|n| n == "skip_next"));
+        // 中斷連結：檔案刪掉，不會再存回來
+        h.tx.send(Cmd::Disconnect).unwrap();
+        wait("刪檔", || !last_file(&f.paths).exists());
+        solo.say(playing(2, "playing", 0));
+        wait("第二首", || now_is(&h, "歌2", "soloist"));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!last_file(&f.paths).exists());
+        let _ = h.tx.send(Cmd::Quit);
+    }
+
+    #[test]
+    fn 別的裝置在播就不顯示上次那首_問不到時也不冒出來() {
+        // 0 在播、1 問不到、2 都停了
+        let step = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let r = step.clone();
+        let f = Fake::new(move |w, _| match (w, r.load(Ordering::Relaxed)) {
+            ("GET /me/player", 0) => ok(json!({
+                "is_playing": true, "progress_ms": 0, "device": { "name": "手機" },
+                "item": { "uri": "spotify:track:r", "name": "遠端", "duration_ms": 200_000, "artists": [], "album": {} },
+            })),
+            ("GET /me/player", 1) => status(500),
+            _ => status(204),
+        });
+        let solo = FakeSolo::new(vec![solo_auth(false), stopped(1, 7000)]);
+        let h = poller_solo(&f, &solo);
+        wait("遠端", || now_is(&h, "遠端", "web"));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(now_is(&h, "遠端", "web"));
+        step.store(1, Ordering::Relaxed);
+        h.tx.send(Cmd::Seek(0)).unwrap();
+        wait("問不到", || lock(&h.shared.now).is_none());
+        // 再問一次還是問不到
+        let n = f.reqs("GET /me/player").len();
+        h.tx.send(Cmd::Pause).unwrap();
+        wait("又問", || f.reqs("GET /me/player").len() > n);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(lock(&h.shared.now).is_none(), "不知道手機停了沒");
+        step.store(2, Ordering::Relaxed);
+        h.tx.send(Cmd::Pause).unwrap();
+        wait("都停了", || now_is(&h, "歌1", "soloist"));
+        // 它自己說別的裝置正在播：也不顯示
+        let mut other = playing(2, "playing", 0);
+        other["is_active"] = false.into();
+        solo.say(other);
+        wait("別的裝置在播", || lock(&h.shared.now).is_none());
         let _ = h.tx.send(Cmd::Quit);
     }
 

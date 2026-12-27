@@ -15,6 +15,7 @@ pub enum Item {
     Device,
     Sort,
     CoverScale,
+    FlowFollow,
     StartFullscreen,
     Screen,
     /// F11 循環要不要經過「這個螢幕全螢幕」
@@ -190,6 +191,7 @@ impl Item {
             Item::Device => tr("播放裝置"),
             Item::Sort => tr("專輯排序"),
             Item::CoverScale => tr("封面大小"),
+            Item::FlowFollow => tr("自動回到正在播放的專輯"),
             Item::StartFullscreen => tr("開啟時全螢幕"),
             Item::Screen => tr("開在哪個螢幕"),
             Item::F11One => tr("F11 包含全螢幕"),
@@ -288,6 +290,7 @@ impl Item {
                 _ => tr("加入時間").into(),
             },
             Item::CoverScale => format!("{:.0}%", cfg.cover_scale * 100.0),
+            Item::FlowFollow => on_off(cfg.flow_follow),
             Item::StartFullscreen => on_off(cfg.start_fullscreen),
             Item::Screen => match cfg.screen {
                 Some(i) => trf("第 {0} 個", &[&i]),
@@ -397,6 +400,7 @@ impl Item {
                 let n = (steps + d).rem_euclid(16);
                 cfg.cover_scale = (n + 5) as f32 / 10.0;
             }
+            Item::FlowFollow => cfg.flow_follow = !cfg.flow_follow,
             Item::StartFullscreen => cfg.start_fullscreen = !cfg.start_fullscreen,
             // 螢幕數量在這裡不知道，所以只在 0..3 之間轉；真的移過去時
             // 超出範圍會被當成「自動」。
@@ -542,6 +546,7 @@ impl Item {
     pub fn is_on(self, cfg: &Config) -> bool {
         let has = |k: &str| cfg.f11_modes.iter().any(|m| m == k);
         match self {
+            Item::FlowFollow => cfg.flow_follow,
             Item::StartFullscreen => cfg.start_fullscreen,
             Item::F11One => has("one"),
             Item::F11Span => has("span"),
@@ -842,7 +847,7 @@ impl Page {
             Page::Display => const {
                 &[
                 ("", &[I::Language]),
-                (tk("封面流"), &[I::Sort, I::CoverScale]),
+                (tk("封面流"), &[I::Sort, I::CoverScale, I::FlowFollow]),
                 (tk("視窗"), &[I::StartFullscreen, I::Screen, I::F11One, I::F11Span, I::CloseToTray, I::TaskbarProgress, I::TaskbarTitle]),
                 (tk("文字與大小"), &[I::FontCjk, I::FontLatin, I::FontPv, I::FontScale, I::UiScale]),
                 (tk("顏色"), &[I::Appearance, I::AccentFollow]),
@@ -900,7 +905,7 @@ mod tests {
         for it in ITEMS {
             assert_eq!(all.iter().filter(|x| *x == it).count(), 1, "{it:?}");
         }
-        assert_eq!(all.len(), ITEMS.len() + 35, "多出來的只有收起左側面板、放大唱片、流動背景、語言、外觀、強調色、叫回迷你視窗、三個字型、字型大小、介面大小、文字 PV 與 PV 分頁共十四列、自動對齊、比對歌詞、逐句補逐字、更新率上限、工作列的進度、曲名、Discord、內建播放與線上瀏覽");
+        assert_eq!(all.len(), ITEMS.len() + 36, "多出來的只有封面流自動回位、收起左側面板、放大唱片、流動背景、語言、外觀、強調色、叫回迷你視窗、三個字型、字型大小、介面大小、文字 PV 與 PV 分頁共十四列、自動對齊、比對歌詞、逐句補逐字、更新率上限、工作列的進度、曲名、Discord、內建播放與線上瀏覽");
     }
 
     #[test]
@@ -947,6 +952,16 @@ mod tests {
         Item::UiScale.cycle(&mut cfg, 1);
         assert_eq!(cfg.ui_scale, 1.5);
         assert_eq!(Item::UiScale.value(&cfg, false, "", "", ""), "150%");
+    }
+
+    #[test]
+    fn 封面流自動回位_舊設定檔沒有這項也是開的() {
+        let mut cfg: Config = serde_json::from_str(r#"{"sort":"name"}"#).unwrap();
+        assert!(Item::FlowFollow.is_on(&cfg));
+        Item::FlowFollow.apply(&mut cfg, Edit::Press);
+        assert!(!cfg.flow_follow);
+        let back: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(!back.flow_follow, "關掉要存得住");
     }
 
     #[test]

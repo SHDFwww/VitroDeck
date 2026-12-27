@@ -500,8 +500,10 @@ const IDLE_HIDE: Duration = Duration::from_millis(3000);
 /// 量過：180 Hz 全速閒置時一顆核心的 25～34%，成本跟幀率成正比（第 7 階段）
 const IDLE_FPS: f32 = 60.0;
 const IDLE_AFTER: Duration = Duration::from_millis(3000);
-/// 封面流滑完多久，收合的左段換回正在播的歌
+/// 封面流滑完多久，收合的左段換回正在播的歌。封面自己會滑回去的時候不看這個，跟封面一起換
 const FLOW_PEEK: Duration = Duration::from_millis(4000);
+/// 封面流多久沒人動，就滑回正在播的那張（`flow_follow`）。比 `FLOW_PEEK` 久，停下來看封面時才不會被拉走
+const FLOW_HOME: Duration = Duration::from_secs(8);
 
 /// 沒在播又沒人動多久之後降到幾 fps（從 `IDLE_AFTER` 的 60 接著往下），最後一段過了就停畫。
 /// 分段是因為一下子停住的話，PV 的光粒、流光會直接凍在半空中，很突兀
@@ -678,10 +680,14 @@ struct App {
     /// 已經自動定位過了。**只做一次** —— 每次換歌都跳位的話，
     /// 使用者正在翻的時候會被搶走控制權。
     positioned: bool,
+    /// 封面流是照存著的那首（`player::SAVED`）定位的：它的專輯
+    saved_album: Option<String>,
     /// 使用者自己動過捲軸／點過封面。動過之後就不再自動跳位。
     user_touched: bool,
     /// 使用者最後一次自己滑封面流（左段收合時，這之後幾秒改顯示中間那張）
     flow_moved: Option<Instant>,
+    /// 最後一次在搜尋、篩選、展開、手指按著封面流，結束後也重新算 [`FLOW_HOME`]
+    flow_held: Option<Instant>,
     /// 正在播、但不在收藏裡的那張專輯。不插的話使用者會看到
     /// 「明明在播卻找不到它在哪」。
     ghost: Option<spotify::Album>,
@@ -1519,8 +1525,16 @@ impl App {
         }
         let found = self.library.iter().position(|a| a.uri == n.album_uri);
 
+        // 剛開起來先站在存著的那首上，接上後發現已經換歌了（在手機上聽過別的）：再定位一次
+        let moved = self.saved_album.take().is_some_and(|u| u != n.album_uri) && !self.user_touched;
+        let saved = n.source == player::SAVED;
+        self.saved_album = saved.then(|| n.album_uri.clone());
+        if moved {
+            (self.ghost, self.ghost_removing, self.ghost_anim) = (None, false, 1.0);
+        }
+
         // ---- 1：第一次定位 ----
-        if !self.positioned && !self.user_touched {
+        if (!self.positioned || moved) && !self.user_touched {
             self.positioned = true;
             let i = match found {
                 Some(i) => i,
@@ -1566,8 +1580,56 @@ impl App {
             self.ghost_at = (self.centre.round().max(0.0) as usize).min(self.library.len());
             self.centre = self.ghost_at as f32;
             self.target_centre = self.centre;
-            self.ghost_anim = 0.0;
+            // 第一個畫面就要在那裡，不用演
+            self.ghost_anim = if saved { 1.0 } else { 0.0 };
         }
+    }
+
+    /// 沒人動封面流一陣子，就滑回正在播的那張；沒在翻的時候換歌也是走這裡跟過去。
+    /// 在歌詞頁、視覺效果頁照樣跟，回來時才會停在對的那張
+    fn follow_playing(&mut self, now: &Option<player::NowPlaying>) {
+        let taken = self.search.is_some()
+            || self.filtered.is_some()
+            || self.drill.is_some()
+            || self.touch.is_some();
+        if taken {
+            self.flow_held = Some(Instant::now());
+            return;
+        }
+        // 開著面板先不動，關掉就照原本的時間算：從面板點歌播，關掉後封面要馬上跟上
+        if self.view == View::Browse && !self.flow_on_top() {
+            return;
+        }
+        let Some(n) = now.as_ref().filter(|n| self.cfg.flow_follow && n.playing) else { return };
+        // 轉場、換清單、正要去歌詞頁：中央那張正在用，等它演完
+        if self.trans.is_some() || self.swap.is_some() || self.lyrics_wait.is_some() {
+            return;
+        }
+        if !self.flow_quiet() {
+            return;
+        }
+        if self.album_at(self.centre_index()).is_some_and(|a| a.uri == n.album_uri) {
+            return;
+        }
+        if let Some(i) = self.playing_index() {
+            self.target_centre = i as f32;
+        }
+    }
+
+    /// 封面流夠久沒人動，可以滑回去了
+    fn flow_quiet(&self) -> bool {
+        [self.flow_moved, self.flow_held].into_iter().flatten().all(|t| t.elapsed() >= FLOW_HOME)
+    }
+
+    /// 收合的左段要不要講中間那張。封面會自己滑回去的話跟它同一刻換回來，不會一個先一個後
+    fn flow_browsing(&self) -> bool {
+        let returns = self.cfg.flow_follow
+            && self.search.is_none()
+            && self.filtered.is_none()
+            && self.drill.is_none()
+            && self.now_flag(|n| n.playing)
+            && self.playing_index().is_some();
+        if returns { !self.flow_quiet() } else { self.flow_moved.is_some_and(|t| t.elapsed() < FLOW_PEEK) }
     }
 
     /// 幽靈的進退場往目標收斂；退場播完才真的拿掉（Python 版的 finishGhostRemoval）。
@@ -2527,6 +2589,13 @@ impl App {
     fn quit(&mut self, el: &ActiveEventLoop) {
         self.save_mini_rect();
         self.mini = None;
+        // 位置要記到現在這一刻。中斷連結過的不記
+        if self.cfg.builtin_player && self.player.shared.authed.load(std::sync::atomic::Ordering::Relaxed) {
+            let now = sync::lock(&self.player.shared.now).clone();
+            if let Some(n) = now {
+                player::save_last(&self.paths, &n);
+            }
+        }
         let _ = self.player.tx.send(player::Cmd::Quit);
         tray::stop();
         el.exit();
@@ -3233,10 +3302,12 @@ impl App {
             Key::Named(NamedKey::PageUp) => self.step(-10.0),
             Key::Named(NamedKey::Home) => {
                 self.user_touched = true;
+                self.flow_moved = Some(Instant::now());
                 self.target_centre = 0.0;
             }
             Key::Named(NamedKey::End) => {
                 self.user_touched = true;
+                self.flow_moved = Some(Instant::now());
                 self.target_centre = (self.album_count() as f32 - 1.0).max(0.0);
             }
             Key::Named(NamedKey::Space) => {
@@ -3378,6 +3449,7 @@ impl App {
             (0..self.album_count()).filter_map(|i| self.album_at(i).cloned()).collect();
         if let Some(i) = search::jump_letter(&shown, self.centre_index(), ch) {
             self.user_touched = true;
+            self.flow_moved = Some(Instant::now());
             self.target_centre = i as f32;
         }
     }
@@ -3638,6 +3710,7 @@ impl App {
             Hit::AboutDisconnect if !self.about_confirm => self.about_confirm = true,
             Hit::AboutDisconnect => {
                 let _ = self.player.tx.send(player::Cmd::Disconnect);
+                self.hub.wipe_past();
                 self.close_about();
             }
             Hit::SetupDashboard if self.setup.as_ref().is_some_and(|s| s.solo) => {
@@ -4110,6 +4183,7 @@ impl App {
             self.stir = Instant::now();
         }
         self.sync_playing(&now);
+        self.follow_playing(&now);
         let from_update = self.updater.toast.lock().ok().and_then(|mut g| g.take());
         if let Some(m) = from_update {
             self.toast(m);
@@ -4157,6 +4231,7 @@ impl App {
         }
         self.flush_volume(false);
         let tools = self.tools();
+        let browsing = self.flow_browsing();
 
         // 替身要用的中央那張。`album_at` 借整個 self，要在借走 self.r 之前拿
         let centre_album = self.album_at(self.centre_index()).cloned();
@@ -4544,7 +4619,7 @@ impl App {
                     title: now.as_ref().map_or("", |n| n.title.as_str()),
                     artist: now.as_ref().map_or("", |n| n.artist.as_str()),
                     album: now.as_ref().map_or("", |n| n.album.as_str()),
-                    browsing: self.flow_moved.is_some_and(|t| t.elapsed() < FLOW_PEEK),
+                    browsing,
                     art: bar_art,
                     pos_ms: pos_now,
                     dur_ms: now.as_ref().map_or(0, |n| n.duration_ms),
@@ -6024,6 +6099,7 @@ fn run(
     });
     el.set_control_flow(ControlFlow::Poll);
     let now = Instant::now();
+    let hub = hub::Hub::new(paths.cache.join("searches.json"));
     let mut app = App {
         window: None,
         r: None,
@@ -6033,8 +6109,10 @@ fn run(
         library,
         albums_rev: 0,
         positioned: false,
+        saved_album: None,
         user_touched: false,
         flow_moved: None,
+        flow_held: None,
         ghost: None,
         ghost_at: 0,
         fake: Vec::new(),
@@ -6133,7 +6211,7 @@ fn run(
         search: None,
         search_keep: None,
         picker: None,
-        hub: Default::default(),
+        hub,
         hub_t: anim::Tween::new(0.0, theme::dur::PANEL_IN, anim::VIEW),
         side_t: anim::Tween::new(0.0, theme::dur::PANEL_IN, anim::VIEW),
         hub_fit: Default::default(),

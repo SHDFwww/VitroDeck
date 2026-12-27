@@ -102,7 +102,7 @@ impl Drop for Fake {
     fn drop(&mut self) {
         let p = &self.paths;
         for _ in 0..30 {
-            for f in [&p.tokens, &p.albums, &p.playlists, &p.resolved, &p.tracks, &p.data.join("api_log.txt"), &p.data.join("smtc_lead.json")] {
+            for f in [&p.tokens, &p.albums, &p.playlists, &p.resolved, &p.tracks, &p.data.join("api_log.txt"), &p.data.join("smtc_lead.json"), &p.data.join("last_played.json"), &p.data.join("searches.json"), &p.data.join("soloist_volume.json")] {
                 let _ = std::fs::remove_file(f);
             }
             std::thread::sleep(Duration::from_millis(50));
