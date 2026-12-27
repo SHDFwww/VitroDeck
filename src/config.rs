@@ -136,11 +136,15 @@ pub struct Config {
     /// 歌詞頁在每句下面顯示翻譯（來源有給才有）。Rust 版才有
     pub lyrics_trans: bool,
     /// 沒在演文字 PV 的歌詞頁，滑鼠停一陣子也把左側面板收起來（唱片縮到左上角、歌詞移過去）。
-    /// 文字 PV 演出時本來就會收，不看這個。預設關。Rust 版才有
+    /// 文字 PV 演出時本來就會收，不看這個。預設開。Rust 版才有
     pub lyrics_fold: bool,
-    /// 上面那個收起來之後，唱片（或方形封面）放大擺在右邊，不是縮在左上角。預設關。Rust 版才有
+    /// 上面那個收起來之後，唱片（或方形封面）放大擺在畫面邊上，不是縮在左上角。預設開。Rust 版才有
     pub lyrics_disc: bool,
-    /// 沒在演文字 PV 的歌詞頁，背景的封面顏色亮一點、慢慢流動，正在唱的那句放大多一點。預設關。Rust 版才有
+    /// 上面那個改擺在左邊（露右半張），歌詞排在它右邊。預設關（在右邊）。Rust 版才有
+    pub lyrics_disc_left: bool,
+    /// 大唱片在畫面上的時候換歌，像真的唱盤那樣收唱臂、換一張唱片再放下（`changer.rs`）。預設開，要大唱片開著才有作用。Rust 版才有
+    pub lyrics_disc_swap: bool,
+    /// 沒在演文字 PV 的歌詞頁，背景的封面顏色亮一點、慢慢流動，正在唱的那句放大多一點。預設開。Rust 版才有
     pub lyrics_flow: bool,
     /// 問酷狗音樂要逐字歌詞（KRC），在網易雲之前。Rust 版才有
     pub lyrics_kugou: bool,
@@ -288,9 +292,11 @@ impl Default for Config {
             lyricsplus_url: String::new(),
             lyrics_traditional: true,
             lyrics_trans: true,
-            lyrics_fold: false,
-            lyrics_disc: false,
-            lyrics_flow: false,
+            lyrics_fold: true,
+            lyrics_disc: true,
+            lyrics_disc_left: false,
+            lyrics_disc_swap: true,
+            lyrics_flow: true,
             lyrics_kugou: true,
             lyrics_netease: true,
             lyrics_autoalign: false,

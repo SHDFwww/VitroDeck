@@ -122,6 +122,9 @@ pub fn run(path: &Path, width: u32, height: u32, scene: &str) -> anyhow::Result<
             // `VITRO_PREFS_PV=1`：文字 PV 開著（「文字 PV 字型」那列才出現），字型照 `VITRO_FONT_PV`
             cfg.lyrics_pv = std::env::var_os("VITRO_PREFS_PV").is_some();
             cfg.font_pv = std::env::var("VITRO_FONT_PV").unwrap_or_default();
+            // `VITRO_PREFS_FOLD=1`：自動收起與放大唱片都開著（「大唱片位置」那列才出現）
+            cfg.lyrics_fold = std::env::var_os("VITRO_PREFS_FOLD").is_some();
+            cfg.lyrics_disc = cfg.lyrics_fold;
             let fonts = match rest.trim_start_matches(':') {
                 "fonts" => Some(crate::prefs::FontSlot::Cjk),
                 "fonts-latin" => Some(crate::prefs::FontSlot::Latin),
@@ -390,7 +393,7 @@ pub fn run(path: &Path, width: u32, height: u32, scene: &str) -> anyhow::Result<
                 },
                 None => albums[0].art.clone(),
             };
-            // `VITRO_FLOW=<秒>`：流動背景流到幾秒的樣子；`VITRO_DISC=1`：收起來時放大唱片（配 `VITRO_FOLD`）
+            // `VITRO_FLOW=<秒>`：流動背景流到幾秒的樣子；`VITRO_DISC=1`（擺左邊用 `left`）：收起來時放大唱片（配 `VITRO_FOLD`）
             let flow = std::env::var("VITRO_FLOW").ok().and_then(|v| v.parse().ok()).map(|t| crate::scene_now::Flow {
                 t,
                 hues: std::env::var("VITRO_ART").ok().and_then(|p| std::fs::read(p).ok())
@@ -457,9 +460,14 @@ pub fn run(path: &Path, width: u32, height: u32, scene: &str) -> anyhow::Result<
                 fx: Default::default(),
                 // `VITRO_FOLD=<0..1>`：左欄收起來多少（設定「自動收起左側面板」）
                 fold: std::env::var("VITRO_FOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
-                big: std::env::var("VITRO_DISC").is_ok_and(|v| v == "1"),
+                big: std::env::var("VITRO_DISC").is_ok_and(|v| v == "1" || v == "left"),
+                big_left: std::env::var("VITRO_DISC").is_ok_and(|v| v == "left"),
                 flow,
+                change: None,
             };
+            if let Ok(times) = std::env::var("VITRO_SWAP") {
+                return shot_swap(&gpu, &target, &mut quads, &mut glass, &mut text, now, &times, path);
+            }
             let c = std::time::Instant::now();
             let mut draw = || {
                 let cv = crate::canvas::Canvas {
@@ -1913,5 +1921,75 @@ fn glass_lab(
     gpu.queue.submit([enc.finish()]);
     target.save_png(gpu, path)?;
     println!("寫出 {} 場景=玻璃試驗場", path.display());
+    Ok(())
+}
+
+/// `VITRO_SWAP=<秒>[,<秒>…]`：大唱片換歌的那段（`changer.rs`），從尾奏開始收唱臂算起，2.9 秒時換歌。
+/// 一個時間存一張 `<檔名>_<毫秒>.png`。`VITRO_SWAP_CUT=1` 是手動切歌（0 秒就換）。
+/// 配 `VITRO_FOLD=1 VITRO_DISC=1`（或 `left`）；新歌的封面用 `VITRO_ART2=<檔>`
+#[allow(clippy::too_many_arguments)]
+fn shot_swap(
+    gpu: &Gpu, target: &Offscreen, quads: &mut crate::quad::QuadRenderer, glass: &mut crate::glass::Glass,
+    text: &mut crate::text::Text, base: crate::scene_now::Now<'_>, times: &str, path: &std::path::Path,
+) -> anyhow::Result<()> {
+    const DT: f32 = 1.0 / 120.0;
+    let next = match std::env::var("VITRO_ART2").ok() {
+        Some(p) => crate::gfx::upload_encoded(gpu, &std::fs::read(p)?, "shot-art2")?,
+        None => crate::scene_flow::fake_albums(gpu, 4)[3].art.clone(),
+    };
+    let cut = std::env::var_os("VITRO_SWAP_CUT").is_some();
+    let at = if cut { 0.0 } else { 2.9 };
+    let dur = 200_000i64;
+    let mut times: Vec<f32> = times.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+    times.sort_by(f32::total_cmp);
+    let outro = crate::changer::outro_at(dur, None);
+    let (mut c, mut v) = (crate::changer::Changer::default(), crate::vinyl::Vinyl::default());
+    let step = |t: f32, c: &mut crate::changer::Changer, v: &mut crate::vinyl::Vinyl| -> i64 {
+        let new = t >= at;
+        let pos = if new { ((t - at) * 1000.0) as i64 } else if cut { 90_000 } else { outro + (t * 1000.0) as i64 };
+        c.step(v, &crate::changer::Input {
+            dt: DT, id: if new { "b" } else { "a" }, art: if new { &next } else { &base.art }, art_ready: true, playing: true,
+            pos, outro, frac: pos as f32 / dur as f32, rpm: 3.0, ok: t >= 0.0,
+        });
+        pos
+    };
+    // 先播一陣子，唱臂到位、唱片在轉
+    for i in 0..1200 {
+        step(i as f32 * DT - 10.0, &mut c, &mut v);
+    }
+    let (mut t, mut pos, mut card) = (0.0f32, 0, 0.0f32);
+    for want in times {
+        while t < want {
+            pos = step(t, &mut c, &mut v);
+            let show = c.announcing() && t - at >= 0.35;
+            card = if (0.0..0.35).contains(&(t - at)) { 0.5 } else { (card + if show { DT } else { -DT } / 0.5).clamp(0.0, 1.0) };
+            t += DT;
+        }
+        let past = t - at;
+        let new = past >= 0.0;
+        let gone = (new && past < 0.35).then(|| 1.0 - past / 0.35);
+        let mut now = crate::scene_now::Now {
+            vinyl: Some(&v),
+            change: c.active().then_some(crate::scene_now::Changing { by: &c, card, gone, title: "第二首歌的名字", artist: "VitroDeck 示範二" }),
+            ..base.clone()
+        };
+        if new {
+            now.art = next.clone();
+            now.title = "第二首歌的名字";
+            now.artist = "VitroDeck 示範二";
+            if gone.is_none() {
+                (now.lyric_ms, now.lyric_scroll, now.pick.focus) = (pos, -1.0, -1.0);
+            }
+        }
+        // 換了封面，背景的快取要重來
+        glass.settle(gpu);
+        glass.end_frame();
+        let cv = crate::canvas::Canvas { gpu, target, quads, glass, text };
+        crate::scene_now::render(cv, &now, fake_chrome(), None, None)?;
+        text.end_frame();
+        let out = path.with_file_name(format!("{}_{:04}.png", path.file_stem().unwrap_or_default().to_string_lossy(), (want * 1000.0).round() as i32));
+        target.save_png(gpu, &out)?;
+    }
+    println!("寫出 {} 場景=換唱片", path.display());
     Ok(())
 }

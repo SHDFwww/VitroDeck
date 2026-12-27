@@ -117,6 +117,22 @@ impl Quad {
         self
     }
 
+    /// 唱盤的轉盤（`deck.wgsl`），矩形要是正方形。`rot` 轉了幾弧度，`rec` 是唱片的半徑（像素）。
+    /// 陰影照唱片那麼大畫
+    pub fn platter(mut self, rot: f32, rec: f32) -> Self {
+        self.border[1] = 8.0;
+        self.radius = [rot, rec, 0.0, 0.0];
+        self
+    }
+
+    /// 拿在手上的唱片（`deck.wgsl`）。`tilt` 是盤面朝哪邊歪，`rot` 是標籤轉幾弧度，`ring` 是標籤外框幾像素。
+    /// 有貼圖就是標籤
+    pub fn record(mut self, tilt: [f32; 2], rot: f32, ring: f32) -> Self {
+        self.border = [ring, 9.0, 0.0, 0.0];
+        self.radius = [self.rect[2] * 0.5, tilt[0], tilt[1], rot];
+        self
+    }
+
     /// 換成三角形。`right` 決定指向哪邊，`round` 是尖角的收斂量。
     ///
     /// 播放鍵這種東西不用字型畫 —— `▶` 在 Windows 會被 Segoe UI Emoji
@@ -243,7 +259,7 @@ impl QuadRenderer {
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("quad.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("quad.wgsl"), include_str!("arm.wgsl")).into()),
+            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("quad.wgsl"), include_str!("arm.wgsl"), include_str!("deck.wgsl")).into()),
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,

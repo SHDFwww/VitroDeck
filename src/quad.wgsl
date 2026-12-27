@@ -145,6 +145,11 @@ fn band(x: f32, a: f32, peak: f32, b: f32) -> f32 {
 /// 底色 #121215、2.8px 一圈的溝紋、標籤外緣（64%）與外圈（96.5%）各一道亮線、
 /// 最外緣壓暗，再疊一層固定在燈的方向上的反光（不跟唱片轉）。
 fn vinyl(p: vec2<f32>, r: f32) -> vec3<f32> {
+    return vinyl_lit(p, r, 0.0, 1.0);
+}
+
+/// 同上，反光多轉 `sweep` 圈、亮 `gain` 倍：唱片拿在手上歪著的時候用（`deck.wgsl`）
+fn vinyl_lit(p: vec2<f32>, r: f32, sweep: f32, gain: f32) -> vec3<f32> {
     let d = length(p);
     let f = d / r;
     // 溝紋。CSS 是硬邊的兩色帶，這裡用正弦：一樣的週期，小尺寸時不會閃
@@ -155,18 +160,19 @@ fn vinyl(p: vec2<f32>, r: f32) -> vec3<f32> {
     c = mix(c, vec3<f32>(0.039, 0.039, 0.047), smoothstep(0.975, 0.985, f));
     // 反光：CSS 的 conic-gradient(from 10deg) —— 角度從正上方順時針算
     let ang = atan2(p.x, -p.y) / 6.2831853;
-    let t = fract(ang - 10.0 / 360.0);
+    let t = fract(ang - 10.0 / 360.0 + sweep);
     let sheen = 0.11 * band(t, 0.06, 0.11, 0.17) + 0.07 * band(t, 0.52, 0.60, 0.67);
     // 只落在溝紋區，不蓋到標籤
     let mask = smoothstep(0.63, 0.645, f);
-    return c + vec3<f32>(sheen * mask);
+    return c + vec3<f32>(sheen * gain * mask);
 }
 
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let half = in.i_rect.zw * 0.5;
     // border.y 是形狀種類：0=圓角矩形 1=右指三角形 2=左指三角形 3=愛心 4=黑膠唱片
-    // 5=右緣漸淡的直角矩形（radius.x 是淡出寬度） 6=柔邊光團 7=唱臂（arm.wgsl）；6、7 在最後面整個換掉。
+    // 5=右緣漸淡的直角矩形（radius.x 是淡出寬度） 6=柔邊光團 7=唱臂（arm.wgsl）
+    // 8=轉盤 9=拿在手上的唱片（deck.wgsl）；6 以上在最後面整個換掉。
     // 三角形的「圓角」用 radius.x 當內縮量，收出來的尖角才不會刺。
     let kind = in.i_border.y;
     var sd: f32;
@@ -247,6 +253,12 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         let shadow = vec4<f32>(in.i_shadow_color.rgb, 1.0) * sa;
         // 陰影墊在本體底下
         out = out + shadow * (1.0 - out.a);
+    }
+    if (kind > 8.5) {
+        return record(in.local, in.i_radius.x, in.i_radius.yz, in.i_radius.w, bw, dpx, in.i_uv.z > in.i_uv.x, in.i_color.a, in.i_shadow, in.i_shadow_color);
+    }
+    if (kind > 7.5) {
+        return platter(in.local, half.x, in.i_radius.x, in.i_radius.y, dpx, in.i_color.a, in.i_shadow, in.i_shadow_color);
     }
     if (kind > 6.5) {
         return arm(in.local, in.i_radius.x, in.i_radius.y, in.i_radius.z, in.i_border.w, dpx, in.i_color.a, in.i_shadow, in.i_shadow_color);

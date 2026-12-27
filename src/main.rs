@@ -93,6 +93,7 @@ mod sync;
 #[cfg_attr(target_os = "android", path = "plat/viz.rs")]
 mod viz;
 mod viz_cat;
+mod changer;
 mod vinyl;
 #[cfg_attr(target_os = "android", path = "plat/vsync.rs")]
 mod vsync;
@@ -495,6 +496,11 @@ fn span_rect(win: &Window) -> Option<(i32, i32, u32, u32)> {
 /// 鍵盤操作不該讓它重新出現，那是使用者明確要求過的行為。
 const IDLE_HIDE: Duration = Duration::from_millis(3000);
 
+/// 換唱片時上一首的歌詞多久淡完
+const LY_GONE_S: f32 = 0.35;
+/// 換唱片時的曲名在開口唱之前多久退掉（要留時間給它淡出、歌詞淡入）
+const CARD_OUT_MS: i64 = 900;
+
 /// 閒置（多久沒操作）或失焦時，主視窗最多每秒畫幾幀。實際是螢幕更新率的整數分之一，
 /// 幀才會平均落在垂直同步上（180 Hz 每三格畫一次、144 Hz 每兩格）。
 /// 量過：180 Hz 全速閒置時一顆核心的 25～34%，成本跟幀率成正比（第 7 階段）
@@ -688,6 +694,10 @@ struct App {
     flow_moved: Option<Instant>,
     /// 最後一次在搜尋、篩選、展開、手指按著封面流，結束後也重新算 [`FLOW_HOME`]
     flow_held: Option<Instant>,
+    /// 封面流最後一次好好停在正在播的那張。`flow_moved`、`flow_held` 比它新，代表是被人翻走的
+    flow_homed: Option<Instant>,
+    /// 停手之後自己滑回去的那一趟（見 [`anim::Glide`]）。換歌跟過去、使用者自己滑都不走這裡
+    flow_glide: Option<anim::Glide>,
     /// 正在播、但不在收藏裡的那張專輯。不插的話使用者會看到
     /// 「明明在播卻找不到它在哪」。
     ghost: Option<spotify::Album>,
@@ -770,6 +780,23 @@ struct App {
     /// 歌詞頁的唱盤，以及上一幀在哪個視圖（判斷「剛進歌詞頁」用）
     vinyl: vinyl::Vinyl,
     vinyl_view: View,
+    /// 換歌時換唱片的動作（`changer.rs`）
+    changer: changer::Changer,
+    /// 換完唱片後左欄先繼續收著（[`changer::stay`]）
+    disc_stay: bool,
+    /// 上面那段裡歌詞還沒到：曲名留在歌詞的位置
+    disc_wait: bool,
+    /// 換唱片時的曲名出現了多少
+    card_t: anim::Tween,
+    /// `VITRO_SWAP_DUMP` 演到哪首、上一張什麼時候存的
+    swap_demo_id: String,
+    swap_dump_at: Instant,
+    /// 歌詞頁上一幀的歌詞與唱到哪（哪首、歌詞、毫秒）。換唱片時上一首的歌詞要淡掉，不是一下就不見
+    ly_last: Option<(String, Arc<lyrics::Lyrics>, i64)>,
+    /// 正在淡掉的歌詞、唱到哪、開始淡的時候有多濃、什麼時候開始
+    ly_gone: Option<(Arc<lyrics::Lyrics>, i64, f32, Instant)>,
+    /// 換唱片時寫著的曲名與歌手。又切歌的話先把舊的淡掉才換字
+    card_song: (String, String),
     /// VITRO_TRANS_DUMP 自動走到第幾步
     dump_step: u8,
     /// 還沒送出去的音量。拖動時每次送都吃配額，所以節流成 200ms 一次
@@ -987,6 +1014,7 @@ impl App {
         let last = (self.album_count() as f32 - 1.0).max(0.0);
         self.target_centre = (idx as f32).min(last);
         self.centre = self.target_centre;
+        self.flow_glide = None;
     }
 
     /// 查詢字串來自開著的搜尋框；框關了但篩選還留著的話，用上次的結果重篩
@@ -1543,6 +1571,7 @@ impl App {
             };
             self.centre = i as f32;
             self.target_centre = i as f32;
+            self.flow_glide = None;
         }
 
         // ---- 2：幽靈 ----
@@ -1580,6 +1609,7 @@ impl App {
             self.ghost_at = (self.centre.round().max(0.0) as usize).min(self.library.len());
             self.centre = self.ghost_at as f32;
             self.target_centre = self.centre;
+            self.flow_glide = None;
             // 第一個畫面就要在那裡，不用演
             self.ghost_anim = if saved { 1.0 } else { 0.0 };
         }
@@ -1609,10 +1639,14 @@ impl App {
             return;
         }
         if self.album_at(self.centre_index()).is_some_and(|a| a.uri == n.album_uri) {
+            self.flow_homed = Some(Instant::now());
             return;
         }
         if let Some(i) = self.playing_index() {
             self.target_centre = i as f32;
+            // 被翻走的才慢慢滑回去；換歌跟過去照原本的速度，連按下一首時才不會拖
+            let away = self.flow_moved.max(self.flow_held) > self.flow_homed;
+            self.flow_glide = (away && self.view == View::Browse).then(|| anim::Glide::new(self.centre, self.target_centre));
         }
     }
 
@@ -2166,15 +2200,16 @@ impl App {
     }
 
     /// 畫面上有大塊東西正在滑：歌詞換句、換歌時封面流滑過去、幽靈封面進退場、選單長出來。
-    /// 這幾種多半發生在沒人碰的時候，照閒置的 60 幀畫會看得出一格一格；每次不到一秒，滑完就降回去
+    /// 這幾種多半發生在沒人碰的時候，照閒置的 60 幀畫會看得出一格一格；每次最多兩秒，滑完就降回去
     fn gliding(&self) -> bool {
         self.devices_t.moving()
             || self.hub_t.moving()
             || self.side_t.moving()
             || match self.view {
-                View::Now => self.lyric_scroll.moving(),
+                View::Now => self.lyric_scroll.moving() || self.changer.active() || self.card_t.moving(),
                 View::Browse => {
-                    self.centre != self.target_centre
+                    self.flow_glide.is_some()
+                        || self.centre != self.target_centre
                         || (self.ghost.is_some() && (self.ghost_removing || self.ghost_anim < 1.0))
                         || self.swap.is_some()
                 }
@@ -2773,7 +2808,8 @@ impl App {
     /// 不然歌詞頁的封面跟剛剛眼前那張不一樣，會以為跳錯了。web 版的 `openLyrics()`。
     fn open_lyrics(&mut self) {
         match self.playing_index() {
-            Some(i) if i != self.centre_index() => {
+            // 正在滑回去的途中目標已經是它了，但畫面還沒到，一樣要等
+            Some(i) if i != self.centre_index() || (self.centre - i as f32).abs() >= 0.45 => {
                 self.target_centre = i as f32;
                 self.lyrics_wait = Some((i as f32, Instant::now()));
             }
@@ -2800,10 +2836,23 @@ impl App {
         if self.trans.as_ref().is_some_and(|t| t.done()) {
             self.trans = None;
         }
-        let k = 1.0 - (-dt * 14.0).exp();
-        self.centre += (self.target_centre - self.centre) * k;
-        if (self.target_centre - self.centre).abs() < 0.001 {
-            self.centre = self.target_centre;
+        // 途中有人來動、要去歌詞頁、換到別頁：不演了，從現在的位置照平常的速度收過去
+        if !self.flow_quiet() || self.lyrics_wait.is_some() || self.view != View::Browse {
+            self.flow_glide = None;
+        }
+        if let Some(g) = self.flow_glide.as_mut() {
+            // 卡了一下也不要一次跳過一大段
+            let left = g.step(dt.min(0.05));
+            self.centre = self.target_centre + left.unwrap_or(0.0);
+            if left.is_none() {
+                self.flow_glide = None;
+            }
+        } else {
+            let k = 1.0 - (-dt * 14.0).exp();
+            self.centre += (self.target_centre - self.centre) * k;
+            if (self.target_centre - self.centre).abs() < 0.001 {
+                self.centre = self.target_centre;
+            }
         }
         if let Some((to, t0)) = self.lyrics_wait {
             if self.view != View::Browse || self.target_centre != to {
@@ -4163,6 +4212,63 @@ impl App {
         out
     }
 
+    /// `VITRO_SWAP_DUMP=<資料夾>`：不必真的播歌，用假的四首走一趟真的視窗。開起來 10 秒後第一首自然播完，
+    /// 24 秒切歌、25 秒再切一次，最後那首的歌詞晚 9 秒才到。換唱片的途中每 0.2 秒存一張（檔名是開起來後的毫秒）；給 `-` 就不存，量幀率用。
+    /// 封面的網址是 `demo:0`～`demo:3`，先放好在 `cache/art`
+    fn swap_demo(&mut self) -> Option<player::NowPlaying> {
+        const AT: [f32; 4] = [0.0, 10.0, 24.0, 25.0];
+        let t = self.boot.elapsed().as_secs_f32();
+        let i = AT.iter().rposition(|a| t >= *a).unwrap_or(0);
+        if t > 2.0 && self.view == View::Browse && self.trans.is_none() {
+            self.set_view(View::Now);
+        }
+        let ms = ((t - AT[i]) * 1000.0) as i64 + if i == 0 { 50_000 } else { 0 };
+        let id = format!("demo{i}");
+        let late = i == 3 && ms < 9000;
+        let key = format!("{id}{late}");
+        if self.swap_demo_id != key {
+            self.swap_demo_id = key;
+            let line = |t: i64, s: &str| lyrics::Line { t, text: s.into(), ..Default::default() };
+            let synced = vec![line(6000, "窗外的雨還沒有停"), line(12_000, "我把燈關掉又重新打開"), line(50_000, "那是今晚最後一班列車"), line(53_000, "")];
+            *sync::lock(&self.player.shared.lyrics) = Some(Arc::new(if late {
+                lyrics::Lyrics { source: "loading".into(), ..Default::default() }
+            } else {
+                lyrics::Lyrics { synced, source: "synced".into(), ..Default::default() }
+            }));
+        }
+        Some(player::NowPlaying {
+            playing: true,
+            id,
+            title: ["第一首", "第二首歌的名字", "第三首", "第四首的名字比較長一點看看會不會折行"][i].into(),
+            artist: "VitroDeck 示範".into(),
+            album: String::new(),
+            album_uri: String::new(),
+            art: player::Art::Url(format!("demo:{i}")),
+            duration_ms: 60_000,
+            progress_ms: ms,
+            smtc_stamp: None,
+            device: String::new(),
+            shuffle: false,
+            repeat: smtc::Repeat::Off,
+            at: Instant::now(),
+            source: "demo",
+            track_uri: String::new(),
+            volume: None,
+            supports_volume: false,
+        })
+    }
+
+    /// 換歌要不要換唱片。開關預設開，所以沒開大唱片的人也要擋掉
+    fn swap_on(cfg: &config::Config) -> bool {
+        cfg.lyrics_disc_swap && cfg.lyrics_fold && cfg.lyrics_disc && cfg.vinyl
+    }
+
+    /// 設定與視窗大小夠不夠換唱片：要有大唱片，方形封面不算
+    fn disc_ready(cfg: &config::Config, fw: f32, fh: f32) -> bool {
+        Self::swap_on(cfg) && !cfg.lyrics_pv
+            && ui::art_big(fw, fh, true, cfg.lyrics_disc_left).is_some()
+    }
+
     /// 文字 PV 要不要開 loopback：聽節拍，或 PV2 的背景幾何、間奏頻譜光帶要頻譜
     fn pv_listens(&self) -> bool {
         let c = &self.cfg;
@@ -4179,6 +4285,7 @@ impl App {
                 && self.pv_ear.is_some_and(|t| t.elapsed() < PV_EAR_KEEP),
         );
         let now = self.player.shared.now.lock().ok().and_then(|g| g.clone());
+        let now = if std::env::var_os("VITRO_SWAP_DUMP").is_some() { self.swap_demo() } else { now };
         if now.as_ref().is_some_and(|n| n.playing) {
             self.stir = Instant::now();
         }
@@ -4312,7 +4419,22 @@ impl App {
         {
             let id = now.as_ref().map_or("", |n| n.id.as_str());
             let v2 = self.cfg.lyrics_pv && self.cfg.lyrics_pv_v2;
-            if id != self.pv_track.0 {
+            // 離開歌詞頁（轉場也結束了）就算了，下次進來從頭
+            if self.view != View::Now && self.trans.is_none() {
+                self.disc_stay = false;
+                if self.changer.active() {
+                    self.changer = Default::default();
+                }
+            }
+            // 換歌那一幀就要知道：先放左欄出來再收回去的話，唱片會抖一下
+            let changing = self.changer.active()
+                || (!id.is_empty() && self.changer.on_other(id) && {
+                    let (fw, fh) = gfx::logical(r.target.width, r.target.height);
+                    Self::disc_ready(&self.cfg, fw, fh) && self.view == View::Now && self.trans.is_none()
+                        && !self.pv_want && self.pv_mix.value() <= 0.0 && self.fold_t.value() * (1.0 - self.chrome) >= 0.98
+                });
+            let same = id == self.pv_track.0;
+            if !same {
                 self.pv_carry = v2 && self.pv_want && !id.is_empty();
                 self.pv_track = (id.to_string(), Instant::now());
                 self.stir = Instant::now();
@@ -4368,7 +4490,10 @@ impl App {
                 self.pv_mix.jump(to);
             }
             // 一般歌詞頁的左欄：剛換歌先放出來讓人看是哪首（跟 PV 退回來待的時間一樣），沒歌詞可看就一直放著
-            let fold = if self.cfg.lyrics_fold && has_text && since >= pv::HOLD_S { 1.0 } else { 0.0 };
+            // 正在換唱片的話就一直收著，換完歌詞還在找也收著等，找完再照這首有沒有歌詞決定
+            self.disc_stay = changer::stay(self.disc_stay, same, changing, loading, has_text);
+            self.disc_wait = self.disc_stay && loading;
+            let fold = if self.cfg.lyrics_fold && ((has_text && since >= pv::HOLD_S) || self.disc_stay) { 1.0 } else { 0.0 };
             if self.view == View::Now {
                 let dur = if self.cfg.lyrics_disc && fold > 0.0 { theme::dur::DISC_FLY } else { theme::dur::LEFT_FOLD };
                 self.fold_t.set_eased(fold, dur, anim::EASE);
@@ -4391,6 +4516,7 @@ impl App {
         if self.view == View::Now && self.cfg.vinyl {
             if self.vinyl_view != View::Now {
                 self.vinyl.enter();
+                self.changer = Default::default();
             }
             let (has, playing, frac) = match &now {
                 Some(n) if !n.id.is_empty() => {
@@ -4401,7 +4527,33 @@ impl App {
             };
             // 替身飛進來的時候唱片定住，落地才開始動，角度才接得上（VINYL.freeze）
             let frozen = self.trans.as_ref().is_some_and(|t| t.shared && t.to == View::Now && t.t() < LAND_S);
-            if !frozen {
+            if !frozen && Self::swap_on(&self.cfg) {
+                let art = match now.as_ref().map(|n| (&n.art, &n.id)) {
+                    Some((player::Art::Url(u), _)) => r.art.get(u),
+                    Some((player::Art::SmtcThumb, id)) => r.art.get_cached(id),
+                    None => r.art.placeholder.clone(),
+                };
+                let (dur, id) = now.as_ref().map_or((0, ""), |n| (n.duration_ms, n.id.as_str()));
+                let ly = self.player.shared.lyrics.lock().ok().and_then(|g| g.clone());
+                let sung = ly.as_deref().and_then(|l| changer::sung_end(l).map(|t| t - lyrics::shift(&self.cfg, Some(l))));
+                let (fw, fh) = gfx::logical(r.target.width, r.target.height);
+                self.changer.step(&mut self.vinyl, &changer::Input {
+                    dt: self.dt as f32,
+                    id,
+                    art_ready: !Arc::ptr_eq(&art, &r.art.placeholder),
+                    art: &art,
+                    playing,
+                    // 拖進度條的時候位置是假的，不要拖到底就開始收
+                    pos: if self.seek_drag.is_some() { 0 } else { pos_now },
+                    outro: changer::outro_at(dur, sung),
+                    frac,
+                    rpm: self.cfg.vinyl_rpm as f32,
+                    ok: Self::disc_ready(&self.cfg, fw, fh) && self.trans.is_none() && !self.pv_want
+                        && self.pv_mix.value() <= 0.0 && self.fold_t.value() * (1.0 - self.chrome) >= 0.98,
+                });
+            } else if !frozen {
+                // 沒在換也要清：記著的那首會過期，再打開開關時會平白換一次
+                self.changer = Default::default();
                 self.vinyl.step(self.dt as f32, has, playing, frac, self.cfg.vinyl_rpm as f32);
             }
         }
@@ -4483,7 +4635,8 @@ impl App {
                 .filter(|s| !s.lyrics.synced.is_empty() || self.cfg.lyrics_pv_v2)
                 .map_or(0.0, |_| self.pv_mix.value());
             let (ch, fold) = now_chrome;
-            let big = self.cfg.lyrics_disc.then(|| ui::art_big(fw, fh, self.cfg.vinyl)).flatten();
+            let big = self.cfg.lyrics_disc.then(|| ui::art_big(fw, fh, self.cfg.vinyl, self.cfg.lyrics_disc_left)).flatten()
+                .map(|b| ui::pull_out(b, self.cfg.lyrics_disc_left, self.changer.ext()));
             let art = scene_now::art_seen(&nl, fh, big, mix, ch, fold);
             let s = art.w;
             // 唱片模式落在中央那圈標籤（唱片直徑 86% 的 62%），不然就是整張方形封面
@@ -4658,10 +4811,47 @@ impl App {
                     },
                     None => r.art.placeholder.clone(),
                 };
+                // 換唱片：上一首的歌詞先淡掉，再寫這首的曲名，快唱了才換成歌詞
+                let id = now.as_ref().map_or("", |n| n.id.as_str());
+                let mut lyric_ms = pos + lyrics::shift(&self.cfg, ly.as_deref());
+                let mut ly = ly;
+                if self.changer.active() {
+                    if let Some((last, l, ms)) = self.ly_last.take_if(|(last, ..)| *last != id) && !last.is_empty() {
+                        // 正寫著曲名的時候又切歌：歌詞本來就沒出來，沒有東西要淡
+                        let a = 1.0 - 2.0 * self.card_t.value();
+                        self.ly_gone = (a > 0.0).then(|| (l, ms, a, Instant::now()));
+                    }
+                } else {
+                    self.ly_gone = None;
+                }
+                self.ly_last = ly.clone().filter(|_| Self::swap_on(&self.cfg)).map(|l| (id.to_string(), l, lyric_ms));
+                let gone = self.ly_gone.as_ref().map(|(.., a, t)| a * (1.0 - t.elapsed().as_secs_f32() / LY_GONE_S)).filter(|a| *a > 0.0);
+                let soon = ly.as_deref()
+                    .and_then(|l| l.synced.iter().find(|x| !x.text.trim().is_empty()))
+                    .is_some_and(|x| x.t - lyric_ms < CARD_OUT_MS);
+                // 0 是歌詞、1 是曲名，正中間兩個都看不到
+                let same = self.card_song.0 == title && self.card_song.1 == artist;
+                if gone.is_some() {
+                    // 從 0 開始的話，這首的歌詞會先閃一下才換成曲名
+                    self.card_t.jump(0.5);
+                } else if !(self.changer.announcing() || self.disc_wait) || soon {
+                    self.card_t.set_eased(0.0, 0.5, anim::SOFT);
+                } else if !same && self.card_t.value() > 0.501 {
+                    self.card_t.set_eased(0.5, 0.2, anim::SOFT);
+                } else {
+                    if !same {
+                        self.card_song = (title.clone(), artist.clone());
+                        self.card_t.jump(0.5);
+                    }
+                    self.card_t.set_eased(1.0, 0.5, anim::SOFT);
+                }
+                if let Some((l, ms, ..)) = self.ly_gone.as_ref().filter(|_| gone.is_some()) {
+                    (ly, lyric_ms) = (Some(l.clone()), *ms);
+                }
                 // 歌詞捲動：換句時從上一句滑過來。換歌或歌詞剛到貨就直接跳，不要從頭捲下來
                 if let Some(l) = ly.as_deref() {
                     let key = format!("{}|{}|{}", now.as_ref().map_or("", |n| n.id.as_str()), l.source, l.synced.len());
-                    let cur = scene_now::current_line(l, pos + lyrics::shift(&self.cfg, Some(l))).map_or(-1.0, |i| i as f32);
+                    let cur = scene_now::current_line(l, lyric_ms).map_or(-1.0, |i| i as f32);
                     if key != self.lyric_for {
                         self.lyric_for = key;
                         self.lyric_scroll.jump(cur);
@@ -4742,7 +4932,7 @@ impl App {
                     position_ms: pos,
                     // 時間補償只加在比對歌詞用的位置上 ——
                     // 進度條與時間顯示的仍然是真的播放位置。
-                    lyric_ms: pos + lyrics::shift(&self.cfg, ly.as_deref()),
+                    lyric_ms,
                     duration_ms: dur,
                     lyrics: ly.as_deref(),
                     playing,
@@ -4757,7 +4947,9 @@ impl App {
                     vinyl: self.cfg.vinyl.then_some(&self.vinyl),
                     fold: now_chrome.1,
                     big: self.cfg.lyrics_disc,
+                    big_left: self.cfg.lyrics_disc_left,
                     flow: self.cfg.lyrics_flow.then(|| scene_now::Flow { t: self.flow_t, hues: self.bg_hues.current(scene_now::HUES_NONE).unwrap_or(scene_now::HUES_NONE) }),
+                    change: (self.changer.active() || self.card_t.value() > 0.0).then(|| scene_now::Changing { by: &self.changer, card: self.card_t.value(), gone, title: &self.card_song.0, artist: &self.card_song.1 }),
                 };
                 let mix = self.pv_mix.value();
                 let pv_in = if let Some(s) = self.pv_snap.as_ref().filter(|_| mix > 0.0) {
@@ -5060,6 +5252,15 @@ impl App {
         if let (Some(dir), Some(tr)) = (std::env::var_os("VITRO_TRANS_DUMP"), &self.trans) {
             let tag = if tr.to == View::Now { "go" } else { "back" };
             let f = std::path::Path::new(&dir).join(format!("{tag}_{:04}.png", (tr.t() * 1000.0) as u32));
+            if let Err(e) = r.target.save_png(&r.gpu, &f) { config::diag(&format!("dump {}: {e}", f.display())); }
+        }
+
+        if (self.changer.active() || self.card_t.value() > 0.0 || self.fold_t.moving())
+            && self.swap_dump_at.elapsed() >= Duration::from_millis(200)
+            && let Some(dir) = std::env::var_os("VITRO_SWAP_DUMP").filter(|d| d != "-")
+        {
+            self.swap_dump_at = Instant::now();
+            let f = std::path::Path::new(&dir).join(format!("x_{:05}.png", self.boot.elapsed().as_millis()));
             if let Err(e) = r.target.save_png(&r.gpu, &f) { config::diag(&format!("dump {}: {e}", f.display())); }
         }
 
@@ -6113,6 +6314,8 @@ fn run(
         user_touched: false,
         flow_moved: None,
         flow_held: None,
+        flow_homed: None,
+        flow_glide: None,
         ghost: None,
         ghost_at: 0,
         fake: Vec::new(),
@@ -6161,6 +6364,15 @@ fn run(
         roll_at: (String::new(), Instant::now()),
         vinyl: Default::default(),
         vinyl_view: View::Browse,
+        changer: Default::default(),
+        disc_stay: false,
+        disc_wait: false,
+        card_t: anim::Tween::new(0.0, 0.5, anim::SOFT),
+        swap_demo_id: String::new(),
+        swap_dump_at: Instant::now(),
+        ly_last: None,
+        ly_gone: None,
+        card_song: Default::default(),
         dump_step: 0,
         vol_pending: None,
         vol_sent: now,

@@ -73,7 +73,7 @@ pub fn run(path: &Path, width: u32, height: u32, scene: &str) -> anyhow::Result<
         let a = it.next()?;
         Some((a, it.next().unwrap_or(i64::MAX).max(a)))
     });
-    // 一般歌詞頁的流動背景、左欄收起來多少、放大唱片（`VITRO_DISC=1`）、唱片模式（`VITRO_VINYL=1`），配 `VITRO_PV_MIX` 看換過去的途中
+    // 一般歌詞頁的流動背景、左欄收起來多少、放大唱片（`VITRO_DISC=1`，擺左邊用 `left`）、唱片模式（`VITRO_VINYL=1`），配 `VITRO_PV_MIX` 看換過去的途中
     let flow = std::env::var("VITRO_FLOW").ok().and_then(|v| v.parse().ok());
     let fold: f32 = std::env::var("VITRO_FOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
     let hues = std::env::var("VITRO_ART").ok().and_then(|p| std::fs::read(p).ok())
@@ -113,6 +113,7 @@ pub fn run(path: &Path, width: u32, height: u32, scene: &str) -> anyhow::Result<
             seek_drag: false,
             vinyl: vinyl.as_ref(),
             big: std::env::var_os("VITRO_DISC").is_some(),
+            big_left: std::env::var("VITRO_DISC").is_ok_and(|v| v == "left"),
             flow: flow.map(|t: f64| crate::scene_now::Flow { t, hues }),
             bg_prev: None,
             lyric_scroll: 0.0,
@@ -120,6 +121,7 @@ pub fn run(path: &Path, width: u32, height: u32, scene: &str) -> anyhow::Result<
             roll: None,
             fx: Default::default(),
             fold,
+            change: None,
         };
         let at = base + Duration::from_millis(ms.max(0) as u64);
         let (track, pv_ly, sms, title, artist) = match swap {

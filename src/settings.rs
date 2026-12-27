@@ -102,8 +102,12 @@ pub enum Item {
     LyricsWordFill,
     /// 一般歌詞頁也自動收起左側面板。只在設定視窗
     LyricsFold,
-    /// 收起來之後唱片放大擺在右邊。只在設定視窗，而且上面那個開著才出現
+    /// 收起來之後唱片放大。只在設定視窗，而且上面那個開著才出現
     LyricsDisc,
+    /// 放大的唱片擺左邊還是右邊。只在設定視窗，而且上面兩個都開著才出現
+    LyricsDiscSide,
+    /// 換歌時演一段換唱片。只在設定視窗，而且要有大唱片（唱片模式）才出現
+    LyricsDiscSwap,
     /// 一般歌詞頁的流動背景。只在設定視窗
     LyricsFlow,
     /// 主視窗的畫面更新率上限。只在設定視窗
@@ -242,6 +246,8 @@ impl Item {
             Item::LyricsWordFill => tr("逐句歌詞補成逐字"),
             Item::LyricsFold => tr("自動收起左側面板"),
             Item::LyricsDisc => tr("收起時放大唱片"),
+            Item::LyricsDiscSide => tr("大唱片位置"),
+            Item::LyricsDiscSwap => tr("換歌時更換唱片"),
             Item::LyricsFlow => tr("流動背景"),
             Item::FpsLimit => tr("畫面更新率上限"),
             Item::TaskbarProgress => tr("工作列顯示播放進度"),
@@ -320,6 +326,8 @@ impl Item {
             Item::LyricsPvCards => on_off(cfg.lyrics_pv_cards),
             Item::LyricsFold => on_off(cfg.lyrics_fold),
             Item::LyricsDisc => on_off(cfg.lyrics_disc),
+            Item::LyricsDiscSide => tr(if cfg.lyrics_disc_left { "左側" } else { "右側" }).into(),
+            Item::LyricsDiscSwap => on_off(cfg.lyrics_disc_swap),
             Item::LyricsFlow => on_off(cfg.lyrics_flow),
             Item::LyricsAutoalign => on_off(cfg.lyrics_autoalign),
             Item::LyricsVerify => on_off(cfg.lyrics_verify),
@@ -439,6 +447,8 @@ impl Item {
             Item::LyricsPvCards => cfg.lyrics_pv_cards = !cfg.lyrics_pv_cards,
             Item::LyricsFold => cfg.lyrics_fold = !cfg.lyrics_fold,
             Item::LyricsDisc => cfg.lyrics_disc = !cfg.lyrics_disc,
+            Item::LyricsDiscSide => cfg.lyrics_disc_left = !cfg.lyrics_disc_left,
+            Item::LyricsDiscSwap => cfg.lyrics_disc_swap = !cfg.lyrics_disc_swap,
             Item::LyricsFlow => cfg.lyrics_flow = !cfg.lyrics_flow,
             Item::LyricsAutoalign => cfg.lyrics_autoalign = !cfg.lyrics_autoalign,
             Item::LyricsVerify => cfg.lyrics_verify = !cfg.lyrics_verify,
@@ -515,6 +525,7 @@ impl Item {
             | Item::Appearance
             | Item::FpsLimit
             | Item::LyricsPvV2
+            | Item::LyricsDiscSide
             | Item::Language => Control::Choice,
             // 自動加十種風格，十一格；值寫風格名
             Item::LyricsPvLook => Control::Slider { steps: PV_LOOKS.len() + 1, ticks: true },
@@ -564,6 +575,7 @@ impl Item {
             Item::LyricsPvCards => cfg.lyrics_pv_cards,
             Item::LyricsFold => cfg.lyrics_fold,
             Item::LyricsDisc => cfg.lyrics_disc,
+            Item::LyricsDiscSwap => cfg.lyrics_disc_swap,
             Item::LyricsFlow => cfg.lyrics_flow,
             Item::LyricsAutoalign => cfg.lyrics_autoalign,
             Item::LyricsVerify => cfg.lyrics_verify,
@@ -597,6 +609,7 @@ impl Item {
             Item::Appearance => APPEARANCES.iter().map(|a| a.label().to_string()).collect(),
             Item::FpsLimit => v(&[tr("跟隨螢幕"), "120", "60", "30"]),
             Item::LyricsPvV2 => v(&["PV1", "PV2"]),
+            Item::LyricsDiscSide => v(&[tr("左側"), tr("右側")]),
             Item::Language => std::iter::once(tr("自動")).chain(crate::i18n::NAMES).map(str::to_string).collect(),
             _ => Vec::new(),
         }
@@ -618,6 +631,7 @@ impl Item {
             }
             Item::FpsLimit => LIMITS.iter().position(|v| *v == cfg.fps_limit),
             Item::LyricsPvV2 => Some(cfg.lyrics_pv_v2 as usize),
+            Item::LyricsDiscSide => Some(!cfg.lyrics_disc_left as usize),
             Item::Language => LANGS.iter().position(|v| *v == cfg.language),
             _ => None,
         };
@@ -633,6 +647,7 @@ impl Item {
             Item::Appearance => cfg.appearance = APPEARANCES.get(i).copied().unwrap_or_default().key().to_string(),
             Item::FpsLimit => cfg.fps_limit = *LIMITS.get(i).unwrap_or(&LIMITS[0]),
             Item::LyricsPvV2 => cfg.lyrics_pv_v2 = i >= 1,
+            Item::LyricsDiscSide => cfg.lyrics_disc_left = i == 0,
             Item::Language => cfg.language = LANGS.get(i).unwrap_or(&LANGS[0]).to_string(),
             _ => {}
         }
@@ -744,6 +759,8 @@ impl Item {
             Item::LyricsPvGeo | Item::LyricsPvWord | Item::LyricsPvCaption | Item::LyricsPvCards => !cfg.lyrics_pv_v2,
             Item::LyricsVerify | Item::LyricsWordFill => !cfg.lyrics_autoalign,
             Item::LyricsDisc => !cfg.lyrics_fold,
+            Item::LyricsDiscSide => !(cfg.lyrics_fold && cfg.lyrics_disc),
+            Item::LyricsDiscSwap => !(cfg.lyrics_fold && cfg.lyrics_disc && cfg.vinyl),
             Item::FontPv => !cfg.lyrics_pv,
             _ => false,
         }
@@ -854,7 +871,7 @@ impl Page {
                 (tk("進階"), &[I::FpsLimit]),
                 ]
             },
-            Page::Lyrics => const { &[("", &[I::LyricsOffset, I::LyricsAutoalign, I::LyricsVerify, I::LyricsWordFill, I::LyricsTraditional, I::Ktv, I::LyricsFold, I::LyricsDisc, I::LyricsFlow])] },
+            Page::Lyrics => const { &[("", &[I::LyricsOffset, I::LyricsAutoalign, I::LyricsVerify, I::LyricsWordFill, I::LyricsTraditional, I::Ktv, I::LyricsFold, I::LyricsDisc, I::LyricsDiscSide, I::LyricsDiscSwap, I::LyricsFlow])] },
             Page::Pv => const {
                 &[
                 ("", &[I::LyricsPv, I::LyricsPvV2, I::LyricsPvLook]),
@@ -905,7 +922,7 @@ mod tests {
         for it in ITEMS {
             assert_eq!(all.iter().filter(|x| *x == it).count(), 1, "{it:?}");
         }
-        assert_eq!(all.len(), ITEMS.len() + 36, "多出來的只有封面流自動回位、收起左側面板、放大唱片、流動背景、語言、外觀、強調色、叫回迷你視窗、三個字型、字型大小、介面大小、文字 PV 與 PV 分頁共十四列、自動對齊、比對歌詞、逐句補逐字、更新率上限、工作列的進度、曲名、Discord、內建播放與線上瀏覽");
+        assert_eq!(all.len(), ITEMS.len() + 38, "多出來的只有封面流自動回位、收起左側面板、放大唱片、大唱片位置、換歌時更換唱片、流動背景、語言、外觀、強調色、叫回迷你視窗、三個字型、字型大小、介面大小、文字 PV 與 PV 分頁共十四列、自動對齊、比對歌詞、逐句補逐字、更新率上限、工作列的進度、曲名、Discord、內建播放與線上瀏覽");
     }
 
     #[test]

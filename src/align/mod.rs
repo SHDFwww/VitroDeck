@@ -274,6 +274,8 @@ pub struct Entry {
     pub checked: u64,
     /// `bad` 是文字比對的結果。不是的話，那是能量相關度封的，要重驗（`retest_old_bans`）
     pub bad_text: bool,
+    /// `bad` 是知道台語不能這樣比之後才封的。不是的話，台語歌詞要放回來一次（`retest_old_bans`）
+    pub bad_tw: bool,
 }
 
 fn read_store(dir: &Path) -> BTreeMap<String, Entry> {
@@ -831,16 +833,18 @@ impl Worker {
         verify_on() && self.asr.ready && !self.asr.broken
     }
 
-    /// 能量相關度封的來源常是誤判，也可能封掉逐字歌詞。播到時放回來重抓一次，讓文字判斷，
-    /// 一首只做一次。要等播到才做：重驗要聽這首的聲音
+    /// 能量相關度封的來源常是誤判，也可能封掉逐字歌詞；台語歌以前會被文字比對誤封。
+    /// 播到時放回來重抓一次，讓現在的規則判斷，一首只做一次。要等播到才做：重驗要聽這首的聲音
     fn retest_old_bans(&mut self, id: &str, l: &Lyrics) -> bool {
-        let Some(mut ent) = entry(&self.dir, id).filter(|e| !e.bad.is_empty() && !e.bad_text) else { return false };
+        let old = |e: &Entry| !e.bad.is_empty() && (!e.bad_text || (!e.bad_tw && verify::taiwanese(&l.synced)));
+        let Some(mut ent) = entry(&self.dir, id).filter(old) else { return false };
         let now = self.shared.now.lock().ok().and_then(|g| g.clone()).filter(|t| t.id == id);
         let (Some(t), Some(s)) = (now, self.song.as_mut().filter(|s| s.local)) else { return false };
         if l.provider == "本機" {
             return false;
         }
         s.lifted = std::mem::take(&mut ent.bad);
+        ent.bad_tw = true;
         s.lyrics = None;
         let msg = format!("重驗 {id}：放回 {}", s.lifted.join("、"));
         save_entry(&self.dir, id, ent);
@@ -992,8 +996,9 @@ impl Worker {
         // 放回來重驗的來源要明確通過才算平反，聽不出字不是新證據
         let lifted = s.lifted.contains(&l.provider);
         let (id, provider, fp) = (s.id.clone(), l.provider.clone(), fingerprint(l));
-        self.log(&format!("比對 {id} {provider} {hit}/{all} {v:?}"));
-        if v == Verdict::Mismatch || (lifted && v != Verdict::Pass) {
+        let tw = verify::taiwanese(&l.synced);
+        self.log(&format!("比對 {id} {provider} {hit}/{all} {v:?}{}", if tw { "（台語，不符不算）" } else { "" }));
+        if !tw && (v == Verdict::Mismatch || (lifted && v != Verdict::Pass)) {
             self.text_wrong(&id, &provider);
             return;
         }
@@ -1013,6 +1018,7 @@ impl Worker {
             ent.bad.push(provider.to_string());
         }
         ent.bad_text = true;
+        ent.bad_tw = true;
         save_entry(&self.dir, id, ent);
         if let Some(t) = now {
             self.shared.toast(tr("這份歌詞好像不是這首歌，換別的來源"));
@@ -1772,6 +1778,49 @@ mod tests {
             let _ = std::fs::remove_file(dir.join(n));
         }
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    fn tw_lyrics(provider: &str) -> Lyrics {
+        let line = |t| Line { t, text: "阮的心事攏無人聽".into(), ..Default::default() };
+        Lyrics { synced: [5000, 6000, 7000].map(line).into(), ..text_lyrics(provider, "") }
+    }
+
+    #[test]
+    fn 台語歌詞對不上也不換() {
+        let (mut w, dir, rx) = worker("taiwanese");
+        *w.shared.now.lock().unwrap() = Some(now_a());
+        let l = tw_lyrics("KuGou");
+        heard_song(&mut w, l.clone());
+        let e = entry(&dir, "a").unwrap();
+        assert!(e.bad.is_empty());
+        assert_eq!(e.checked, fingerprint(&l), "記成比過，之後不再比");
+        assert!(w.song.as_ref().unwrap().lyrics.is_some(), "歌詞不動");
+        assert_eq!(rx.try_iter().count(), 0, "不重抓");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn 台語歌以前的誤封放回來一次() {
+        let (mut w, dir, rx) = worker("taiwanese-old");
+        w.retry_at = Some(Instant::now() + Duration::from_secs(3600));
+        save_entry(&dir, "a", Entry { bad: vec!["QQ Music".into()], bad_text: true, ..Default::default() });
+        *w.shared.now.lock().unwrap() = Some(now_a());
+        w.handle(Msg::Poll(Poll { q: 10_000_000, id: "a".into(), pos: 1000, playing: true, dur: 100_000, local: true, sure: true }));
+        assert!(!w.retest_old_bans("a", &text_lyrics("LRCLIB", SONG_TEXT)), "華語的文字封鎖照舊");
+        assert!(w.retest_old_bans("a", &tw_lyrics("LRCLIB")));
+        assert!(entry(&dir, "a").unwrap().bad.is_empty());
+        assert_eq!(rx.try_iter().count(), 1);
+        // 放回來的那份聽不出來，也不會再封回去
+        let s = w.song.as_mut().unwrap();
+        s.lyrics = Some(tw_lyrics("QQ Music"));
+        s.text_todo = true;
+        s.heard = Some(vec![Seg { t: 5000.0, e: 8000.0, text: SONG_TEXT.into() }]);
+        w.check_text();
+        assert!(entry(&dir, "a").unwrap().bad.is_empty());
+        // 之後才封的（例如配到華語歌詞）不再放
+        w.text_wrong("a", "KuGou");
+        assert!(!w.retest_old_bans("a", &tw_lyrics("QQ Music")), "只做一次");
+        cleanup(&dir);
     }
 
     #[test]

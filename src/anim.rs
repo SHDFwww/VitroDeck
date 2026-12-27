@@ -77,6 +77,51 @@ pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
+/// 封面流自己滑回去的那一趟：慢慢起步、中段快、超過目標一點點，再慢慢收回來。
+///
+/// 超過的量以「張」為上限而不是跟距離成比例，隔幾百張也只多滑不到半張，中央那張不會換人。
+/// 記的是離目標還有多遠，途中清單增減、目標跟著平移時不會跳
+#[derive(Clone, Copy, Debug)]
+pub struct Glide {
+    /// 出發時離目標多遠（張，帶正負）
+    off: f32,
+    t: f32,
+}
+
+impl Glide {
+    /// 最多超過幾張。要小於 0.5，不然中央會短暫變成隔壁那張
+    const OVER: f32 = 0.32;
+    /// 到了之後花多久收回來
+    const SETTLE_S: f32 = 0.6;
+
+    pub fn new(from: f32, to: f32) -> Self {
+        Self { off: from - to, t: 0.0 }
+    }
+
+    /// 主要那段滑多久：越遠越久，但不會久到像在等它
+    fn travel_s(&self) -> f32 {
+        (0.8 + 0.13 * self.off.abs().ln_1p()).min(1.4)
+    }
+
+    /// 走 `dt` 秒，回傳現在離目標多遠；到了就是 `None`
+    pub fn step(&mut self, dt: f32) -> Option<f32> {
+        self.t += dt;
+        let (travel, d) = (self.travel_s(), self.off.abs());
+        let end = travel + Self::SETTLE_S;
+        if d == 0.0 || self.t >= end {
+            return None;
+        }
+        // 兩頭都平的曲線，把時間往前擠：加速短、減速長
+        let w = 1.0 - (1.0 - phase(self.t, 0.0, travel)).powf(1.6);
+        let left = d * (1.0 - w * w * (3.0 - 2.0 * w));
+        // 超過的那一下疊在減速段上，才不會先停住再倒退。x²(1-x)³ 的最高點在 0.4，值是 0.03456
+        let start = travel * 0.45;
+        let x = phase(self.t, start, end - start);
+        let over = Self::OVER * (1.0 - (-d / 1.5).exp()) * x * x * (1.0 - x).powi(3) / 0.03456;
+        Some(self.off.signum() * (left - over))
+    }
+}
+
 /// 從目前的值補到新目標，花固定時間、走指定曲線。中途換目標就從**當下的值**重新出發，
 /// 跟 CSS transition 被打斷時的行為一樣，不會跳。
 #[derive(Clone, Copy, Debug)]
@@ -163,6 +208,34 @@ mod tests {
                 last = v;
             }
         }
+    }
+
+    #[test]
+    fn 封面流滑回去_慢起步_只超過一點點_再慢慢收回() {
+        const DT: f32 = 1.0 / 180.0;
+        for (from, to) in [(1.0, 0.0), (0.0, 1.0), (4.0, 9.0), (0.0, 40.0), (400.0, 3.0)] {
+            let mut g = Glide::new(from, to);
+            let (mut path, mut left) = (vec![(from - to).abs()], Some(0.0));
+            while left.is_some() {
+                left = g.step(DT);
+                // 一律換成「離目標還有多遠」，負的就是超過
+                path.push(left.unwrap_or(0.0) * (from - to).signum());
+            }
+            let secs = path.len() as f32 * DT;
+            assert!((1.4..=2.05).contains(&secs), "{from}→{to} 花了 {secs} 秒");
+            let step: Vec<f32> = path.windows(2).map(|w| w[0] - w[1]).collect();
+            let top = step.iter().copied().fold(0.0, f32::max);
+            assert!(step[0] < top * 0.1, "{from}→{to} 一起步就衝");
+            let low = path.iter().copied().fold(0.0, f32::min);
+            assert!((-0.4..-0.1).contains(&low), "{from}→{to} 超過 {low}");
+            // 只掉頭一次，收回來比滑過去慢，最後輕輕停住
+            let turns = step.windows(2).filter(|w| w[0] > 0.0 && w[1] < 0.0).count();
+            assert_eq!(turns, 1, "{from}→{to}");
+            assert!(step.windows(2).all(|w| w[0] >= 0.0 || w[1] <= 1e-4), "{from}→{to} 來回晃");
+            assert!(-step.iter().copied().fold(0.0, f32::min) < top * 0.6, "{from}→{to} 收得太急");
+            assert!(step.last().unwrap().abs() < 0.001, "{from}→{to} 最後一格是跳過去的");
+        }
+        assert!(Glide::new(3.0, 3.0).step(DT).is_none());
     }
 
     #[test]

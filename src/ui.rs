@@ -1131,24 +1131,55 @@ pub fn lyrics_folded(l: &NowL, fw: f32, fh: f32, em: f32) -> (f32, f32) {
     (x, l.lyrics_x + l.lyrics_w - x)
 }
 
-/// 左欄收起來時，放大擺在右邊的唱片（設定「收起時放大唱片」）那一格。唱片的圓心落在畫面右緣，剛好露出半張；
-/// 方形封面切掉難看，整張放得下。畫面不夠寬就回 `None`，照舊縮在左上角
-pub fn art_big(fw: f32, fh: f32, vinyl: bool) -> Option<Rect> {
+/// 左欄收起來時，放大的唱片（設定「收起時放大唱片」）那一格，`left` 是擺左邊還是右邊。
+/// 唱片的圓心落在畫面那一側的邊緣，剛好露出半張；方形封面切掉難看，整張放得下。
+/// 畫面不夠寬就回 `None`，照舊縮在左上角
+pub fn art_big(fw: f32, fh: f32, vinyl: bool, left: bool) -> Option<Rect> {
     if fw < fh * 1.3 {
         return None;
     }
     Some(if vinyl {
         // 唱片中心在這一格寬的 43%、高的 57%（`vinyl::CX`、`CY`）
         let s = fh * 1.12;
-        Rect::new(fw - s * 0.43, fh * 0.5 - s * 0.57, s, s)
+        Rect::new(if left { 0.0 } else { fw } - s * 0.43, fh * 0.5 - s * 0.57, s, s)
     } else {
         let s = (fh * 0.62).min(fw * 0.34);
-        Rect::new(fw * 0.95 - s, (fh - s) * 0.5, s, s)
+        Rect::new(if left { fw * 0.05 } else { fw * 0.95 - s }, (fh - s) * 0.5, s, s)
     })
 }
 
-/// 大唱片在右邊時歌詞的左緣與寬度：擺在唱片左邊剩下的地方中間，一欄一樣約 22 個全形字
-pub fn lyrics_beside(l: &NowL, fw: f32, em: f32, big: &Rect) -> (f32, f32) {
+/// 換唱片時大唱片從露半張伸出來到露四分之三：往畫面裡移半個半徑。`ext` 是伸出來多少（0..1）
+pub fn pull_out(big: Rect, left: bool, ext: f32) -> Rect {
+    let d = big.w * 0.43 * 0.5 * ext;
+    Rect::new(big.x + if left { d } else { -d }, big.y, big.w, big.h)
+}
+
+/// 大唱片整個伸出來時歌詞的左緣與寬度：連收回去的唱臂也要讓開。`x` 是平常的左緣
+pub fn lyrics_pulled(l: &NowL, fw: f32, big: &Rect, x: f32) -> (f32, f32) {
+    let left = big_on_left(l, big);
+    // 唱臂收回去時離唱片中心最遠的地方，是那一格寬的 55%
+    let (cx, reach) = (pull_out(*big, left, 1.0).x + big.w * 0.43, big.w * 0.55 + fw * 0.012);
+    let (x, right) = if left {
+        ((cx + reach).max(x), l.lyrics_x + l.lyrics_w)
+    } else {
+        (x.min(fw * 0.05), cx - reach)
+    };
+    (x, (right - x).max(fw * 0.2))
+}
+
+/// 大唱片（[`art_big`]）是不是擺在左邊
+pub fn big_on_left(l: &NowL, big: &Rect) -> bool {
+    big.cx() < l.lyrics_x
+}
+
+/// 旁邊有大唱片時歌詞的左緣與寬度：擺在剩下的地方中間，一欄一樣約 22 個全形字。
+/// `vinyl`：唱片在那一格裡只佔到寬的 86%，右邊是空的
+pub fn lyrics_beside(l: &NowL, fw: f32, em: f32, big: &Rect, vinyl: bool) -> (f32, f32) {
+    if big_on_left(l, big) {
+        let left = big.x + big.w * if vinyl { 0.86 } else { 1.0 } + fw * 0.035;
+        let x = (left + ((fw - left - 22.0 * em) * 0.5).max(0.0)).min(l.lyrics_x).max(left);
+        return (x, l.lyrics_x + l.lyrics_w - x);
+    }
     let right = big.x - fw * 0.035;
     let x = ((right - 22.0 * em) * 0.5).max(fw * 0.05).min(l.lyrics_x);
     (x, right - x)
@@ -1379,21 +1410,37 @@ mod tests {
     }
 
     #[test]
-    fn 大唱片在右邊時歌詞不壓到它而且欄寬夠用() {
-        for vinyl in [true, false] {
-            for (fw, fh) in [(831.0, 374.0), (914.0, 411.0), (1280.0, 800.0), (1920.0, 1080.0), (2560.0, 1440.0), (3440.0, 1440.0)] {
+    fn 歌詞不壓到大唱片而且欄寬夠用() {
+        for (vinyl, left) in [(true, false), (false, false), (true, true), (false, true)] {
+            for (fw, fh) in [(831.0, 374.0), (914.0, 411.0), (1050.0, 800.0), (1280.0, 800.0), (1920.0, 1080.0), (2560.0, 1440.0), (3440.0, 1440.0)] {
                 let n = now(fw, fh);
-                let big = art_big(fw, fh, vinyl).unwrap();
-                let (x, w) = lyrics_beside(&n, fw, lyric_size(fw), &big);
-                assert!(x > 0.0 && x + w < big.x, "{fw}x{fh} 歌詞壓到大唱片");
+                let big = art_big(fw, fh, vinyl, left).unwrap();
+                assert_eq!(big_on_left(&n, &big), left);
+                let (x, w) = lyrics_beside(&n, fw, lyric_size(fw), &big, vinyl);
+                if vinyl {
+                    // 伸出來剛好露四分之三張，歌詞讓得開
+                    let out = pull_out(big, left, 1.0);
+                    let r = big.w * 0.43;
+                    let c = out.x + r;
+                    let seen = if left { c + r } else { fw - (c - r) };
+                    assert!((seen / (2.0 * r) - 0.75).abs() < 0.001);
+                    let (px, pw) = lyrics_pulled(&n, fw, &big, x);
+                    assert!(if left { px >= c + r && px >= x } else { px + pw <= c - r + 1.0 || pw <= fw * 0.2 + 1.0 });
+                }
+                if left {
+                    let edge = big.x + big.w * if vinyl { 0.86 } else { 1.0 };
+                    assert!(x > edge && x + w < fw, "{fw}x{fh} 歌詞壓到大唱片");
+                } else {
+                    assert!(x > 0.0 && x + w < big.x, "{fw}x{fh} 歌詞壓到大唱片");
+                }
                 assert!(w >= 14.0 * lyric_size(fw), "{fw}x{fh} 歌詞欄剩太窄：{w}");
                 if vinyl {
-                    assert!((big.x + big.w * 0.43 - fw).abs() < 0.01, "圓心要在畫面右緣");
+                    assert!((big.x + big.w * 0.43 - if left { 0.0 } else { fw }).abs() < 0.01, "圓心要在畫面邊緣");
                 }
             }
         }
         // 直向、接近正方形的視窗放不下
-        assert!(art_big(800.0, 800.0, true).is_none());
+        assert!(art_big(800.0, 800.0, true, false).is_none());
     }
 
     #[test]

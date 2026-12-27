@@ -14,6 +14,7 @@ use crate::theme;
 use crate::ui::{self, Hit};
 use std::sync::Arc;
 
+#[derive(Clone)]
 pub struct Now<'a> {
     pub title: &'a str,
     pub artist: &'a str,
@@ -51,10 +52,26 @@ pub struct Now<'a> {
     /// 一般歌詞頁的左欄收起來多少（0 = 都在，1 = 整欄淡掉、唱片縮到左上角、歌詞移過去）。
     /// 設定「自動收起左側面板」沒開就一直是 0
     pub fold: f32,
-    /// 收起來時唱片放大擺在右邊（設定「收起時放大唱片」），不縮在左上角。PV 演出時不算
+    /// 收起來時唱片放大（設定「收起時放大唱片」），不縮在左上角。PV 演出時不算
     pub big: bool,
+    /// 放大的唱片擺左邊（設定「大唱片位置」），不然在右邊
+    pub big_left: bool,
     /// 流動背景（設定「流動背景」）。`None` 就是原本那張不動的
     pub flow: Option<Flow>,
+    /// 換歌時的換片動作（設定「換歌時更換唱片」）。沒在換、也沒寫著曲名就是 `None`
+    pub change: Option<Changing<'a>>,
+}
+
+/// 大唱片正在換片：唱片伸出來、歌詞讓開，換上新歌之後在歌詞的位置寫一下曲名
+#[derive(Clone, Copy)]
+pub struct Changing<'a> {
+    pub by: &'a crate::changer::Changer,
+    /// 曲名出現了多少；歌詞同時退掉。0 是歌詞、1 是曲名，正中間兩個都看不到
+    pub card: f32,
+    pub title: &'a str,
+    pub artist: &'a str,
+    /// 上一首的歌詞還沒淡完，剩多少（`Now::lyrics` 這時給的是上一首的）
+    pub gone: Option<f32>,
 }
 
 /// 流動背景這一幀要的東西
@@ -358,7 +375,7 @@ pub fn art_box(l: &ui::NowL, fh: f32, left: Option<f32>) -> ui::Rect {
     ui::Rect::new(m + (a.x - m) * g, m + (a.y - m) * g, s, s)
 }
 
-/// 歌詞頁這一刻看得到的是哪張唱片、在哪：右邊那張大的，或左欄（左上角）那張。
+/// 歌詞頁這一刻看得到的是哪張唱片、在哪：放大的那張，或左欄（左上角）那張。
 /// 封面流 ⇄ 歌詞頁的替身照這個飛。`big` 是大唱片那一格，沒有就給 `None`
 pub fn art_seen(l: &ui::NowL, fh: f32, big: Option<ui::Rect>, mix: f32, chrome: f32, fold: f32) -> ui::Rect {
     match big {
@@ -367,13 +384,14 @@ pub fn art_seen(l: &ui::NowL, fh: f32, big: Option<ui::Rect>, mix: f32, chrome: 
     }
 }
 
-/// 有大唱片時，那張唱片離右邊多近：0 在左邊（左欄或 PV 的左上角），1 在右邊的大位置
+/// 有大唱片時，那張唱片離大位置多近：0 在左欄或 PV 的左上角，1 在大位置
 fn fly(fold: f32, mix: f32) -> f32 {
     fold * (1.0 - mix.min(1.0))
 }
 
 /// 有大唱片（`big`）時唱片這一刻在哪。從頭到尾只有一張：左欄收起來（`fold`）、收著的時候開關 PV（`mix`）
-/// 都是同一張在左邊與右邊之間飛。先往上緣走再往下彎，直直飛過去會從歌詞中間穿過
+/// 都是同一張在兩個位置之間飛。大位置在右邊時先往上緣走再往下彎，直直飛過去會從歌詞中間穿過；
+/// 在左邊就在旁邊而已，直直過去
 fn art_fly(l: &ui::NowL, fh: f32, big: &ui::Rect, mix: f32, chrome: f32, fold: f32) -> ui::Rect {
     let e = fly(fold, mix);
     if e >= 1.0 {
@@ -388,7 +406,11 @@ fn art_fly(l: &ui::NowL, fh: f32, big: &ui::Rect, mix: f32, chrome: f32, fold: f
     let d = 1.0 - e;
     let s = a.w + (big.w - a.w) * e;
     let (m0, small) = ui::art_corner(fh);
-    let ctrl = (a.cx() + (big.cx() - a.cx()) * 0.8, m0 + small * 0.5);
+    let ctrl = if ui::big_on_left(l, big) {
+        ((a.cx() + big.cx()) * 0.5, (a.cy() + big.cy()) * 0.5)
+    } else {
+        (a.cx() + (big.cx() - a.cx()) * 0.8, m0 + small * 0.5)
+    };
     let at = |p: f32, c: f32, q: f32| p * d * d + 2.0 * c * d * e + q * e * e;
     ui::Rect::new(at(a.cx(), ctrl.0, big.cx()) - s * 0.5, at(a.cy(), ctrl.1, big.cy()) - s * 0.5, s, s)
 }
@@ -411,6 +433,26 @@ fn smooth(c: f32) -> f32 {
 /// `fold` 是一般歌詞頁自己收起來多少（[`Now::fold`]）。兩個取收得多的那個，開關 PV 時已經收著的就不會彈出來
 pub fn left_chrome(mix: f32, chrome: f32, fold: f32) -> f32 {
     1.0 - (mix.min(1.0) * (1.0 - chrome)).max(fold)
+}
+
+/// 換唱片時的曲名與歌手，寫在歌詞那一欄、垂直置中
+fn title_card(text: &mut Text, (title, artist): (&str, &str), (x, w): (f32, f32), mid: f32, size: f32, a: f32, dy: f32) {
+    let k = text.font_scale();
+    // 只差一點點就放得下一行的，縮小一點，不要折一個字到下一行
+    let one = text.measure_weight(title, size * 1.12, size, None, 700).0;
+    let ts = size * 1.12 * if one > w && one * 0.72 <= w { w / (one + 2.0) } else { 1.0 };
+    let tl = ts * 1.26;
+    let (as_, al) = (size * 0.56, size * 0.56 * 1.4);
+    let gap = size * 0.34;
+    let th = text.measure_weight(title, ts, tl, Some(w), 700).1;
+    let ah = if artist.is_empty() { 0.0 } else { text.measure_weight(artist, as_, al, Some(w), 400).1 };
+    // 淡入時從下面一點點浮上來
+    text.set_fx(a, dy + 14.0 * (1.0 - a));
+    let y = mid - (th + gap + ah) * 0.5;
+    // `push` 照原本的行高對中線，這裡是照放大後的高度排的
+    let fix = |line: f32| line * (k - 1.0) * 0.5;
+    text.push(title, x, y + fix(tl), ts, tl, theme::ink(1.0), 700, Some(w), None);
+    text.push(artist, x, y + th + gap + fix(al), as_, al, theme::ink(0.62), 400, Some(w), None);
 }
 
 /// `pv` 有給就是文字 PV 模式
@@ -553,9 +595,17 @@ pub fn render(
     if flow.is_some() && left_a > 0.0 && theme::mode() == theme::Mode::Dark {
         quads.push(Quad::new(-2.0, -2.0, l.lyrics_x, fh + 4.0).fade_right(l.lyrics_x * 0.6).color(theme::scrim(0.3 * left_a * (1.0 - mix))));
     }
+    let ext = now.change.map_or(0.0, |c| c.by.ext());
     let mut art = |b: ui::Rect, a: f32, big: f32| match now.vinyl {
         _ if a <= 0.0 => {}
-        Some(v) => crate::vinyl::draw(quads, v, b.x, b.y, b.w, &now.art, crate::vinyl::Fx { alpha: a, big, ..now.fx.vinyl() }),
+        Some(v) => {
+            let fx = crate::vinyl::Fx { alpha: a, big, big_left: now.big_left, rest: ext, ..now.fx.vinyl() };
+            let label = now.change.and_then(|c| c.by.label()).unwrap_or(&now.art);
+            // 唱片往哪邊拿、拿多遠才整張離開畫面：大唱片往它靠的那一邊，其他的往左
+            let (cx, r) = (b.x + b.w * 0.43, b.w * 0.43 * 1.35);
+            let travel = if big > 0.0 && !now.big_left { fw - cx + r } else { -(cx + r) };
+            crate::vinyl::draw(quads, v, b.x, b.y, b.w, label, fx, now.change.and_then(|c| c.by.change(travel)));
+        }
         None if now.fx.hide_art => {}
         None => {
             let q = Quad::new(b.x, b.y, b.w, b.w)
@@ -565,9 +615,10 @@ pub fn render(
             quads.push_tex(if a < 1.0 { q.color(theme::tex(a)) } else { q }, &now.art);
         }
     };
-    // 收起來時唱片放大到右邊，從左欄飛過去
-    let big = now.big.then(|| ui::art_big(fw, fh, now.vinyl.is_some())).flatten();
+    // 收起來時唱片放大，從左欄飛過去
+    let big = now.big.then(|| ui::art_big(fw, fh, now.vinyl.is_some(), now.big_left)).flatten();
     if let Some(b) = big {
+        let b = ui::pull_out(b, now.big_left, ext);
         art(art_fly(&l, fh, &b, mix, pv_chrome, now.fold), 1.0, fly(now.fold, mix));
     } else {
         art(art_box(&l, fh, (pv_on || now.fold > 0.0).then_some(chrome)), 1.0, 0.0);
@@ -576,7 +627,13 @@ pub fn render(
     let (ly_a, ly_dy) = now.fx.lyrics();
     // 換成 PV 的途中，一般的歌詞比 PV 漫過來早一點淡掉、往上飄一點（淡到一點點就不給點了）
     let (ly_a, ly_dy) = if pv_on { (ly_a * (1.0 - mix * 1.4).max(0.0), ly_dy - 24.0 * mix) } else { (ly_a, ly_dy) };
-    let ly_a = if big.is_some() { ly_a * pass_dim(now.fold) } else { ly_a };
+    let ly_a = if big.is_some_and(|b| !ui::big_on_left(&l, &b)) { ly_a * pass_dim(now.fold) } else { ly_a };
+    // 曲名與歌詞擺在同一個地方：一個退完另一個才出來，不疊著
+    let (ly_a, card_a) = match now.change {
+        Some(Changing { gone: Some(g), .. }) => (ly_a * g, 0.0),
+        Some(c) => (ly_a * (1.0 - 2.0 * c.card).max(0.0), ly_a * (2.0 * c.card - 1.0).max(0.0)),
+        None => (ly_a, 0.0),
+    };
     quads.set_fx(left_a, left_dy);
 
     // 進度條
@@ -663,7 +720,7 @@ pub fn render(
     // 途中寬度不補間（每幀重排，字會一直跳行），而是兩種排法各畫一份交叉淡化
     let em = ui::lyric_size(fw) * text.font_scale();
     let (fold_x, fold_w) = match &big {
-        Some(b) => ui::lyrics_beside(&l, fw, em, b),
+        Some(b) => ui::lyrics_beside(&l, fw, em, b, now.vinyl.is_some()),
         None => ui::lyrics_folded(&l, fw, fh, em),
     };
     let slide = fold_slide(now.fold);
@@ -671,6 +728,26 @@ pub fn render(
     let grow = if flow.is_some() { 0.10 } else { 0.03 };
     let (lw, fold_w) = if flow.is_some() { (lw * 1.03 / 1.10, fold_w * 1.03 / 1.10) } else { (lw, fold_w) };
     let lx = l.lyrics_x + (fold_x - l.lyrics_x) * slide;
+    // 換唱片時唱片伸出來，歌詞再往旁邊讓。跟左欄收起來同一套：從一種排法換到另一種
+    let (lx, lw, fold_w, slide) = match &big {
+        Some(b) if ext > 0.0 && slide > 0.0 => {
+            let (px, pw) = ui::lyrics_pulled(&l, fw, b, fold_x);
+            let pw = if flow.is_some() { pw * 1.03 / 1.10 } else { pw };
+            let lx = lx + (px - fold_x) * ext * slide;
+            if slide >= 1.0 { (lx, fold_w, pw, ext) } else { (lx, lw, fold_w, slide) }
+        }
+        _ => (lx, lw, fold_w, slide),
+    };
+    // 唱片退回去之後歌詞還沒到的話，曲名留著等。左欄出來就跟著淡掉，那邊有寫
+    // 欄寬一律照唱片伸出來時的，不然退到底那一刻會重新折行
+    if let (Some(c), Some(b)) = (now.change.filter(|_| card_a > 0.0), &big) {
+        let (pw, a) = (ui::lyrics_pulled(&l, fw, b, fold_x).1, card_a * fold_slide(now.fold));
+        let pw = if flow.is_some() { pw * 1.03 / 1.10 } else { pw };
+        if a > 0.0 {
+            title_card(text, (c.title, c.artist), (lx, pw), l.lyrics_mid, ui::lyric_size(fw), a, ly_dy);
+            text.set_fx(ly_a, ly_dy);
+        }
+    }
     match now.lyrics {
         // 文字 PV 已經畫過了，而且整個換過去了
         _ if pv_on && mix >= 1.0 => {}
@@ -1093,7 +1170,7 @@ mod tests {
     fn 替身飛往看得到的那張唱片() {
         let (fw, fh) = (1920.0, 1080.0);
         let l = crate::ui::now(fw, fh);
-        let big = crate::ui::art_big(fw, fh, true);
+        let big = crate::ui::art_big(fw, fh, true, false);
         assert_eq!(art_seen(&l, fh, big, 0.0, 1.0, 0.0), l.art); // 左欄還在
         assert_eq!(art_seen(&l, fh, big, 0.0, 0.0, 1.0), big.unwrap()); // 收起來了
         let corner = art_seen(&l, fh, None, 0.0, 0.0, 1.0);
@@ -1101,13 +1178,13 @@ mod tests {
         assert_eq!(art_seen(&l, fh, big, 1.0, 0.0, 1.0), corner); // PV 演出時也是
     }
 
-    /// 從頭到尾只有一張唱片：左欄收起來、收著時開關 PV，都是連著飛到右邊，不跳
+    /// 從頭到尾只有一張唱片：左欄收起來、收著時開關 PV，都是連著飛到大位置，不跳
     #[test]
-    fn 唱片連著飛到右邊() {
-        for vinyl in [true, false] {
+    fn 唱片連著飛到大位置() {
+        for (vinyl, left) in [(true, false), (false, false), (true, true), (false, true)] {
             let (fw, fh) = (1920.0, 1080.0);
             let l = crate::ui::now(fw, fh);
-            let big = crate::ui::art_big(fw, fh, vinyl).unwrap();
+            let big = crate::ui::art_big(fw, fh, vinyl, left).unwrap();
             let corner = art_seen(&l, fh, None, 0.0, 0.0, 1.0);
             // (起點, 進度 → 開關 PV 的 mix、控制列的 chrome、左欄收起的 fold)
             let pv = |e: f32| (1.0 - e, 0.0, 1.0);

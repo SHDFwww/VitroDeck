@@ -134,6 +134,42 @@ pub fn judge(hit: usize, all: usize) -> Verdict {
     }
 }
 
+/// 台語歌詞才會用的字詞（`s2tw` 之後）。華語偶爾也用的，把華語的用法列在 [`NOT_TAIWANESE`]
+const TAIWANESE: &[&str] = &[
+    "袂", "毋", "嘸", "佇", "咧", "阮", "恁", "攏", "暝", "囝", "啉", "蹛", "踮", "佮", "擱再", "閣再", "閣愛", "咱",
+    "猶原", "親像", "鬥陣", "斗陣", "逗陣", "按怎", "啥物", "會凍", "會當", "遮爾", "目屎", "歹勢", "代誌", "代志",
+    "查某", "查埔", "今仔", "明仔", "無法度", "予我", "予你", "予伊", "予人", "乎我", "乎你", "乎伊", "乎人",
+];
+/// 含有上面的字、但不是台語的詞，先拿掉再找
+const NOT_TAIWANESE: &[&str] = &[
+    "在乎", "似乎", "幾乎", "關乎", "近乎", "出乎", "合乎", "給予", "賦予", "授予", "寄予", "咱們", "咱倆", "咧嘴", "踮腳", "踮起",
+    "佇立", "合攏", "靠攏", "拉攏", "聚攏", "圍攏", "毋須", "毋庸", "毋寧", "聯袂", "分袂", "衣袂",
+];
+/// 有台語字詞的句子至少要這麼多句、佔這麼多，才當成台語歌詞
+const TAIWANESE_MIN_LINES: usize = 3;
+const TAIWANESE_RATIO: f32 = 0.05;
+
+/// 是不是台語歌詞。whisper 不會台語，會寫成音近的華語，對的歌常常也只有 0～18% 對得上，
+/// 所以比不出來不能當配錯
+pub fn taiwanese(lines: &[Line]) -> bool {
+    let (mut hit, mut all) = (0, 0);
+    for l in lines.iter().filter(|l| !l.text.trim().is_empty()) {
+        // 日文也有「佇」「暝」
+        if l.text.chars().any(|c| matches!(c, '\u{3040}'..='\u{30ff}')) {
+            return false;
+        }
+        all += 1;
+        let mut t = crate::zh::s2tw(&l.text);
+        for w in NOT_TAIWANESE {
+            if t.contains(w) {
+                t = t.replace(w, " ");
+            }
+        }
+        hit += usize::from(TAIWANESE.iter().any(|w| t.contains(w)));
+    }
+    hit >= TAIWANESE_MIN_LINES && hit as f32 >= all as f32 * TAIWANESE_RATIO
+}
+
 /// whisper 猜的語言不可信時（台語被猜成緬甸語）改用的語言：看歌詞用什麼字
 pub fn lang_of(lines: &[Line]) -> &'static str {
     let (mut kana, mut hangul, mut han, mut all) = (0, 0, 0, 0);
@@ -520,6 +556,33 @@ mod tests {
         assert_eq!(lang_of(&[line(0, "時間走了")]), "zh");
         assert_eq!(lang_of(&[line(0, "사랑해요")]), "ko");
         assert_eq!(lang_of(&[line(0, "you and me")]), "en");
+    }
+
+    #[test]
+    fn 認得出台語歌詞() {
+        let song = |v: &[&str]| v.iter().map(|t| line(0, t)).collect::<Vec<_>>();
+        assert!(taiwanese(&song(&["阮的心事無人聽", "你敢會記得", "暝日攏咧想你", "親像風吹"])));
+        assert!(taiwanese(&song(&["阮的心事无人听", "拢是为着你", "亲像风吹", "犹原等你"])), "簡體也要認得");
+        assert!(!taiwanese(&song(&["我不在乎你", "在乎你的人", "給予我力量", "咱們走吧", "踮起腳尖"])), "華語的用法不算");
+        assert!(!taiwanese(&song(&["今天天氣很好", "阿嬤說阮的", "我們走吧", "明天見"])), "只有一句不算");
+        assert!(!taiwanese(&song(&["佇んでいる", "佇む人", "暝い夜", "佇む"])), "日文");
+    }
+
+    /// 列出歌詞快取裡認成台語的歌：
+    /// `VITRO_LYRICS_DIR=<cache\lyrics> cargo test --release 列出台語 -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn 列出台語歌詞() {
+        let Some(dir) = std::env::var_os("VITRO_LYRICS_DIR") else { return };
+        let mut all = 0;
+        for f in std::fs::read_dir(dir).unwrap().flatten() {
+            let Ok(l) = serde_json::from_slice::<Lyrics>(&std::fs::read(f.path()).unwrap()) else { continue };
+            all += usize::from(!l.synced.is_empty());
+            if taiwanese(&l.synced) {
+                eprintln!("{} {}", f.path().file_stem().unwrap().to_string_lossy(), l.synced[l.synced.len() / 2].text);
+            }
+        }
+        eprintln!("共 {all} 首");
     }
 
     #[test]
